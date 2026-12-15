@@ -514,6 +514,10 @@ async function runAction(action, successMessage) {
   } catch (error) {
     const message = typeof error === 'string' ? error : error?.message || 'Terjadi error.';
     showToast(message, 'error');
+    if (isMac && message.startsWith('Permission macOS:')) {
+      permissionMenu.open = true;
+      void refreshPermissions();
+    }
     await notifyUser('MyTBC', message);
     return null;
   } finally {
@@ -584,6 +588,7 @@ async function startFlow() {
 
 async function captureScreenshot(options = {}) {
   if (!state.parentFolder || state.status !== 'recording') return;
+  await checkBeforeCapture();
 
   const legacyHideWindow = typeof options === 'boolean' ? options : false;
   const hideWindow = typeof options === 'boolean' ? legacyHideWindow : Boolean(options.hideWindow);
@@ -659,6 +664,7 @@ function redrawMarks() {
 }
 async function beginMarkCapture(hideWindow = false) {
   if (markActive || markSaving || !state.parentFolder || state.status !== 'recording') return;
+  await checkBeforeCapture();
   // Existing global shortcut fires while target window is focused, so do not hide app on shortcut.
   const dataUrl = await invoke('begin_mark_capture', { parentFolder: state.parentFolder, currentTcName: state.currentTcName, hideWindow });
   const img = new Image();
@@ -742,6 +748,7 @@ function configureMarkEditor() {
 
 async function captureFullscreenScreenshot() {
   if (!state.parentFolder || state.status !== 'recording') return;
+  await checkBeforeCapture();
 
   // [FULLSCREEN_DELAY_CAPTURE_FIX]
   // Fullscreen macOS berada di Space terpisah dan window F11 kadang tidak kembali fokus otomatis.
@@ -759,6 +766,7 @@ async function captureFullscreenScreenshot() {
 
 async function captureDualWindowScreenshot(hideWindow = false) {
   if (!state.parentFolder || state.status !== 'recording') return;
+  await checkBeforeCapture();
 
   const capture = await invoke('capture_dual_window_screenshot', {
     parentFolder: state.parentFolder,
@@ -792,6 +800,7 @@ async function captureDualWindowScreenshot(hideWindow = false) {
 
 async function captureLongScreenshot(hideWindow = false) {
   if (!state.parentFolder || state.status !== 'recording') return;
+  await checkBeforeCapture(true);
 
   showToast('Long screenshot berjalan. Jangan scroll, gerakkan mouse, atau mengetik sampai selesai.');
   const capture = await invoke('capture_long_screenshot', {
@@ -948,6 +957,87 @@ async function openLatestRelease() {
   await openExternal(state.updateInfo?.releaseUrl || GITHUB_RELEASES_URL);
 }
 
+// Native permission status, never requests access on launch/focus/refresh.
+const permissionMenu = document.querySelector('#permissionMenu');
+const permissionLabel = document.querySelector('#permissionLabel');
+let permissionRefreshId = 0;
+let permissionRequestBusy = false;
+
+function setPermissionRow(id, value) {
+  const row = document.querySelector(id);
+  row.dataset.state = value === true ? 'granted' : value === false ? 'denied' : 'unknown';
+  row.textContent = value === true ? 'Granted' : value === false ? 'Not granted' : 'Unknown';
+}
+
+function renderPermissions(permissions) {
+  if (permissions?.applicable === false) {
+    permissionMenu.classList.add('hidden');
+    return;
+  }
+  const screen = permissions?.screenRecording;
+  const access = permissions?.accessibility;
+  setPermissionRow('#screenPermissionStatus', screen);
+  setPermissionRow('#accessPermissionStatus', access);
+  const status = screen === false ? 'blocked' : screen === true && access === true ? 'ready' : screen === true && access === false ? 'warning' : 'unknown';
+  permissionMenu.dataset.state = status;
+  permissionLabel.textContent = status === 'ready' ? 'Permissions OK' : status === 'blocked' ? 'Screen blocked' : status === 'warning' ? 'Scroll permission' : 'Permissions ?';
+}
+
+async function refreshPermissions() {
+  if (!isMac) return null;
+  const id = ++permissionRefreshId;
+  try {
+    const permissions = await invoke('get_capture_permissions');
+    if (id === permissionRefreshId) renderPermissions(permissions);
+    return permissions;
+  } catch (_) {
+    if (id === permissionRefreshId) renderPermissions(null);
+    return null;
+  }
+}
+
+async function checkBeforeCapture(needsAccessibility = false) {
+  if (!isMac) return;
+  const permissions = await refreshPermissions();
+  if (permissions?.screenRecording === false) {
+    throw new Error('Permission macOS: Screen Recording belum diizinkan. Buka Permissions di header, aktifkan izin, lalu Quit dan buka ulang MyTBC.');
+  }
+  if (needsAccessibility && permissions?.accessibility === false) {
+    throw new Error('Permission macOS: Long Screenshot membutuhkan Accessibility. Buka Permissions di header MyTBC.');
+  }
+}
+
+function configurePermissions() {
+  if (!isMac) return;
+  permissionMenu.classList.remove('hidden');
+  const screenButton = document.querySelector('#screenPermissionBtn');
+  const accessButton = document.querySelector('#accessPermissionBtn');
+  const settingsAction = async (kind) => {
+    if (permissionRequestBusy) return;
+    permissionRequestBusy = true;
+    screenButton.disabled = accessButton.disabled = true;
+    try {
+      if (kind === 'screen') await invoke('request_screen_capture_permission');
+      else await invoke('open_capture_permission_settings', { kind });
+    } catch (error) {
+      showToast(String(error?.message || error), 'error');
+    } finally {
+      permissionRequestBusy = false;
+      screenButton.disabled = accessButton.disabled = false;
+      await refreshPermissions();
+    }
+  };
+  screenButton.addEventListener('click', () => settingsAction('screen'));
+  accessButton.addEventListener('click', () => settingsAction('accessibility'));
+  document.querySelector('#refreshPermissionBtn').addEventListener('click', refreshPermissions);
+  permissionMenu.addEventListener('toggle', () => { if (permissionMenu.open) refreshPermissions(); });
+  window.addEventListener('focus', refreshPermissions);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshPermissions(); });
+  document.addEventListener('click', (event) => { if (permissionMenu.open && !permissionMenu.contains(event.target)) permissionMenu.open = false; });
+  document.addEventListener('keydown', (event) => { if (event.key === 'Escape') permissionMenu.open = false; });
+  refreshPermissions();
+}
+
 function configureWorkspace() {
   const storageKey = 'mytbc-theme-v2';
   const applyTheme = (theme) => {
@@ -1019,6 +1109,7 @@ async function registerShortcutListeners() {
 
 async function initApp() {
   configureWorkspace();
+  configurePermissions();
   registerButtonHandlers();
   configureMarkEditor();
   registerShortcutListeners();

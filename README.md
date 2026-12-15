@@ -204,3 +204,11 @@ Catatan migrasi: karena nama aplikasi dan identifier berubah, Windows/macOS bisa
 - Shortcut tersedia melalui popover di header; pilihan Light/Dark tetap menggunakan `mytbc-theme-v2`.
 - Command Tauri, backend Rust, global shortcut, format evidence, dan versi aplikasi tetap sama (1.0.18).
 - Validasi desain dilakukan di Chromium dengan data simulasi; build dan pengujian capture native pada Windows/macOS belum dilakukan.
+
+### V3 — macOS permission guard
+
+- Header Permissions menampilkan status native Screen Recording (`CGPreflightScreenCaptureAccess`) dan Accessibility (`AXIsProcessTrusted`), dengan refresh saat aplikasi kembali aktif. Windows tidak menampilkan panel ini.
+- Semua capture memeriksa izin layar sebelum menyembunyikan window; Long Screenshot juga memeriksa Accessibility. API yang tidak tersedia dilaporkan sebagai Unknown dan mempertahankan jalur capture lama.
+- Grant / Settings adalah satu-satunya aksi baru yang meminta Screen Recording; startup, refresh, dan shortcut hanya mengecek. Izin diberikan oleh user melalui macOS, bukan otomatis. Long Screenshot masih dapat memerlukan izin Automation untuk System Events.
+- Jika izin masih ditolak setelah diaktifkan, Quit dan buka ulang app dari /Applications. Jika diperlukan, reset hanya permission app melalui `tccutil reset ScreenCapture com.temanakun.mytbc` lalu beri izin kembali.
+- Bundle identifier dan versi tetap. Patch ini tidak menambahkan sertifikat Developer ID atau notarization. Build unsigned/ad-hoc masih bisa memerlukan izin ulang setelah update; untuk stabilitas antar-release diperlukan identitas signing yang konsisten.

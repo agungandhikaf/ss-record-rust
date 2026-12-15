@@ -20,6 +20,110 @@ use std::{
 use tauri::{GlobalShortcutManager, Manager};
 use uuid::Uuid;
 
+// Native, non-prompting permission preflight. Resolve the screen API dynamically
+// so older macOS versions without the symbol retain the existing capture path.
+#[cfg(target_os = "macos")]
+mod mac_permissions {
+  use std::ffi::{c_char, c_int, c_void};
+
+  extern "C" {
+    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+  }
+
+  #[link(name = "ApplicationServices", kind = "framework")]
+  extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+  }
+
+  pub fn screen_access(request: bool) -> Option<bool> {
+    let symbol: &[u8] = if request { b"CGRequestScreenCaptureAccess\0" } else { b"CGPreflightScreenCaptureAccess\0" };
+    // SAFETY: CoreGraphics exports these exact C bool(void) functions on supported
+    // macOS versions. The handle stays open for the duration of the call.
+    unsafe {
+      let handle = dlopen(b"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics\0".as_ptr().cast(), 1);
+      if handle.is_null() { return None; }
+      let address = dlsym(handle, symbol.as_ptr().cast());
+      let result = if address.is_null() { None } else {
+        let check: unsafe extern "C" fn() -> bool = std::mem::transmute(address);
+        Some(check())
+      };
+      let _ = dlclose(handle);
+      result
+    }
+  }
+
+  pub fn accessibility() -> bool {
+    // AXIsProcessTrusted reports trust without requesting or changing it.
+    unsafe { AXIsProcessTrusted() != 0 }
+  }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CapturePermissions {
+  applicable: bool,
+  screen_recording: Option<bool>,
+  accessibility: Option<bool>,
+}
+
+#[tauri::command]
+fn get_capture_permissions() -> CapturePermissions {
+  #[cfg(target_os = "macos")]
+  { CapturePermissions { applicable: true, screen_recording: mac_permissions::screen_access(false), accessibility: Some(mac_permissions::accessibility()) } }
+  #[cfg(not(target_os = "macos"))]
+  { CapturePermissions { applicable: false, screen_recording: None, accessibility: None } }
+}
+
+#[tauri::command]
+fn open_capture_permission_settings(kind: String) -> Result<(), String> {
+  #[cfg(target_os = "macos")]
+  {
+    use std::process::Command;
+    let pane = match kind.as_str() {
+      "screen" => "Privacy_ScreenCapture",
+      "accessibility" => "Privacy_Accessibility",
+      _ => return Err("Jenis permission tidak dikenal.".into()),
+    };
+    let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
+    let result = Command::new("/usr/bin/open").arg(url).status().map_err(|e| e.to_string())?;
+    if !result.success() { return Err("Buka System Settings > Privacy & Security secara manual.".into()); }
+    Ok(())
+  }
+  #[cfg(not(target_os = "macos"))]
+  { let _ = kind; Err("Pengaturan ini hanya tersedia di macOS.".into()) }
+}
+
+#[tauri::command]
+fn request_screen_capture_permission() -> Result<(), String> {
+  #[cfg(target_os = "macos")]
+  {
+    // Only called from the explicit user action, never at startup or on a shortcut.
+    if mac_permissions::screen_access(false) != Some(true) {
+      let _ = mac_permissions::screen_access(true);
+    }
+    open_capture_permission_settings("screen".into())
+  }
+  #[cfg(not(target_os = "macos"))]
+  { Err("Pengaturan ini hanya tersedia di macOS.".into()) }
+}
+
+fn ensure_capture_permission(needs_accessibility: bool) -> Result<(), String> {
+  #[cfg(target_os = "macos")]
+  {
+    if mac_permissions::screen_access(false) == Some(false) {
+      return Err("Permission macOS: Screen Recording belum diizinkan. Buka Permissions di header MyTBC, aktifkan izin, lalu Quit dan buka ulang MyTBC.".into());
+    }
+    if needs_accessibility && !mac_permissions::accessibility() {
+      return Err("Permission macOS: Long Screenshot memerlukan Accessibility. Buka Permissions di header MyTBC. Automation untuk System Events mungkin juga diperlukan.".into());
+    }
+  }
+  #[cfg(not(target_os = "macos"))]
+  let _ = needs_accessibility;
+  Ok(())
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ShortcutStatus {
@@ -764,6 +868,7 @@ fn prepare_long_viewport(image: DynamicImage) -> DynamicImage {
 fn capture_display_image(screen: &Screen, file_path: &Path) -> Result<image::DynamicImage, String> {
   use std::process::Command;
 
+  ensure_capture_permission(false)?;
   let temp_name = file_path
     .file_name()
     .and_then(|name| name.to_str())
@@ -793,6 +898,8 @@ fn capture_display_image(screen: &Screen, file_path: &Path) -> Result<image::Dyn
     }
   }
 
+  // Do not invoke the fallback if permission was revoked during native capture.
+  ensure_capture_permission(false)?;
   let image = screen.capture().map_err(|e| format!("Gagal mengambil screenshot: {e}"))?;
   Ok(image::DynamicImage::ImageRgba8(image))
 }
@@ -1001,7 +1108,7 @@ fn send_scroll_key(key: ScrollKey) -> Result<(), String> {
   } else {
     let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Err(format!(
-      "macOS menolak kontrol scroll. Aktifkan Accessibility untuk MyTBC di System Settings > Privacy & Security > Accessibility. {detail}"
+      "macOS menolak kontrol scroll. Periksa Accessibility dan Automation (System Events) untuk MyTBC di System Settings > Privacy & Security. {detail}"
     ))
   }
 }
@@ -1756,6 +1863,7 @@ fn begin_mark_capture(window: tauri::Window, store: tauri::State<MarkDraftStore>
   if parent_folder.trim().is_empty() || current_tc_name.trim().is_empty() { return Err("Mulai flow terlebih dahulu.".into()); }
   let session = read_session_file(Path::new(&parent_folder)).ok_or("Session tidak ditemukan.")?;
   if session.status != "recording" || session.current_tc_name != current_tc_name { return Err("TC aktif sudah berubah; ulangi capture.".into()); }
+  ensure_capture_permission(false)?;
   if hide_window { let _ = window.hide(); thread::sleep(Duration::from_millis(650)); }
   let result = (|| {
     let screen = Screen::all().map_err(|e| e.to_string())?.into_iter().next().ok_or("Layar tidak ditemukan.")?;
@@ -1832,6 +1940,7 @@ fn capture_screenshot(
   fullscreen_mode: Option<bool>,
   capture_delay_ms: Option<u64>,
 ) -> Result<CaptureResult, String> {
+  ensure_capture_permission(false)?;
   let fullscreen_mode = fullscreen_mode.unwrap_or(false);
 
   if hide_window {
@@ -1864,6 +1973,7 @@ fn capture_dual_window_screenshot(
   current_step: u32,
   hide_window: bool,
 ) -> Result<CaptureResult, String> {
+  ensure_capture_permission(false)?;
   if hide_window {
     let _ = window.hide();
     thread::sleep(Duration::from_millis(650));
@@ -1887,6 +1997,7 @@ fn capture_long_screenshot(
   current_step: u32,
   hide_window: bool,
 ) -> Result<CaptureResult, String> {
+  ensure_capture_permission(true)?;
   if hide_window {
     let _ = window.hide();
     thread::sleep(Duration::from_millis(1_200));
@@ -2011,7 +2122,10 @@ fn main() {
       capture_long_screenshot,
       finish_flow,
       open_path,
-      get_shortcut_status
+      get_shortcut_status,
+      get_capture_permissions,
+      request_screen_capture_permission,
+      open_capture_permission_settings
     ])
     .run(tauri::generate_context!())
     .expect("error while running tauri application");
