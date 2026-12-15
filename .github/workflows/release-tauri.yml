@@ -55,10 +55,12 @@ jobs:
           cp "${files[0]}" "release-assets/MyTBC_x64_v.${VERSION}.exe"
           ls -la release-assets
 
-      - name: Upload Windows installer to GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
         with:
-          files: release-assets/*
+          name: release-windows
+          path: release-assets/*
+          if-no-files-found: error
 
   build-mac:
     name: Build Mac DMG
@@ -105,7 +107,32 @@ jobs:
           cp "${files[0]}" "release-assets/MyTBC_mac_v.${VERSION}.dmg"
           ls -la release-assets
 
-      - name: Upload Mac installer to GitHub Release
+      - name: Upload Mac release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish both installers
+    needs: [build-windows, build-mac]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download both installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+      - name: Verify both files
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          test -s "release-assets/MyTBC_x64_v.${VERSION}.exe"
+          test -s "release-assets/MyTBC_mac_v.${VERSION}.dmg"
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: release-assets/*
+          fail_on_unmatched_files: true

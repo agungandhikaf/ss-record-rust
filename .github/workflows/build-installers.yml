@@ -2,9 +2,6 @@ name: Build Tauri Installers
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
 
 jobs:
   build:
@@ -15,11 +12,11 @@ jobs:
       matrix:
         platform:
           - name: Windows
-            os: windows-latest
+            os: windows-2022
             build_command: npm run dist:win
             artifact_name: mytbc-windows
           - name: macOS
-            os: macos-latest
+            os: macos-14
             build_command: npm run dist:mac
             artifact_name: mytbc-macos
 

@@ -196,3 +196,28 @@ Catatan migrasi: karena nama aplikasi dan identifier berubah, Windows/macOS bisa
 - Menu Evidence menampilkan capture terakhir dari state sesi saat ini dan tombol membuka folder TC/parent. Ini bukan galeri seluruh PNG; untuk seluruh file gunakan Open Current TC.
 - File yang berubah: `index.html`, `src/main.js`, `src/styles.css`, `README.md`. Update ini dikemas sebagai ZIP patch berisi file berubah saja (path relatif dari root project).
 - Pengujian: `npm ci && npm run dev`, cek perpindahan menu, persistensi light/dark setelah restart, shortcut global saat browser fokus, flow start/next/pending/finish/resume, semua mode capture, mark editor, captions.txt, serta halaman Update.
+
+## Redesign V3 — Compact Workspace (draft)
+
+- Satu halaman tanpa sidebar: parent folder, lima mode capture, active flow, daftar TC, recent evidence, dan update.
+- Daftar TC menggunakan scroll internal; ukuran default window 980 × 740 dan minimum tetap 680 × 620.
+- Shortcut tersedia melalui popover di header; pilihan Light/Dark tetap menggunakan `mytbc-theme-v2`.
+- Command Tauri, backend Rust, global shortcut, format evidence, dan versi aplikasi tetap sama (1.0.18).
+- Validasi desain dilakukan di Chromium dengan data simulasi; build dan pengujian capture native pada Windows/macOS belum dilakukan.
+
+### V3 — macOS permission guard
+
+- Header Permissions menampilkan status native Screen Recording (`CGPreflightScreenCaptureAccess`) dan Accessibility (`AXIsProcessTrusted`), dengan refresh saat aplikasi kembali aktif. Windows tidak menampilkan panel ini.
+- Semua capture memeriksa izin layar sebelum menyembunyikan window; Long Screenshot juga memeriksa Accessibility. API yang tidak tersedia dilaporkan sebagai Unknown dan mempertahankan jalur capture lama.
+- Grant / Settings adalah satu-satunya aksi baru yang meminta Screen Recording; startup, refresh, dan shortcut hanya mengecek. Izin diberikan oleh user melalui macOS, bukan otomatis. Long Screenshot masih dapat memerlukan izin Automation untuk System Events.
+- Jika izin masih ditolak setelah diaktifkan, Quit dan buka ulang app dari /Applications. Jika diperlukan, reset hanya permission app melalui `tccutil reset ScreenCapture com.temanakun.mytbc` lalu beri izin kembali.
+- Bundle identifier dan versi tetap. Patch ini tidak menambahkan sertifikat Developer ID atau notarization. Build unsigned/ad-hoc masih bisa memerlukan izin ulang setelah update; untuk stabilitas antar-release diperlukan identitas signing yang konsisten.
+
+### v1.0.19 — Compact capture & evidence tools
+
+- Selected Area: Ctrl/⌘+Shift+E, drag an area of the frozen screen, Enter saves to the active TC and clipboard, M opens the same annotation editor, C copies without saving, Esc cancels. Drag again to adjust the selection. Current capture engine selects the existing first/default display; multi-monitor selection is not implemented.
+- Capture + Mark: red 3px rectangle selected automatically for every new capture. Circle, arrow, text, highlight, pixelate, number, solid redact; undo/redo; Enter/Esc retained. Text is entered in toolbar before placing.
+- Evidence Gallery: preview, switch TC independently of recording, copy, edit numbered captions, annotate existing evidence, reorder in the gallery, archive. Original filenames are unchanged; ordering is stored in `.mytbc-gallery-order.json`. Archived PNG and metadata backup are in `.mytbc-trash`; original edited PNGs in `.mytbc-originals`. Historical captions are retained. Do not share hidden backups containing sensitive content.
+- Native menu bar / system tray: Hide or close window to keep shortcuts active; Open MyTBC restores workspace; Quit MyTBC exits. Finish Flow does not quit. macOS uses Accessory activation policy.
+- Permission guard, existing shortcut keys and bundle identifier remain unchanged. No stable signing or auto-start-at-login added.
+- Build test workflow runs on demand. Tag `v1.0.19` triggers release workflow; release only publishes after both installers build. Native testing required before release.
