@@ -16,7 +16,7 @@ jobs:
             build_command: npm run dist:win
             artifact_name: mytbc-windows
           - name: macOS
-            os: macos-14
+            os: macos-15
             build_command: npm run dist:mac
             artifact_name: mytbc-macos
 

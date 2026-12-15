@@ -58,7 +58,7 @@ jobs:
 
   build-mac:
     name: Build Mac DMG
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: Checkout source
