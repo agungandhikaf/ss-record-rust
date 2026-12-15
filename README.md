@@ -212,3 +212,12 @@ Catatan migrasi: karena nama aplikasi dan identifier berubah, Windows/macOS bisa
 - Grant / Settings adalah satu-satunya aksi baru yang meminta Screen Recording; startup, refresh, dan shortcut hanya mengecek. Izin diberikan oleh user melalui macOS, bukan otomatis. Long Screenshot masih dapat memerlukan izin Automation untuk System Events.
 - Jika izin masih ditolak setelah diaktifkan, Quit dan buka ulang app dari /Applications. Jika diperlukan, reset hanya permission app melalui `tccutil reset ScreenCapture com.temanakun.mytbc` lalu beri izin kembali.
 - Bundle identifier dan versi tetap. Patch ini tidak menambahkan sertifikat Developer ID atau notarization. Build unsigned/ad-hoc masih bisa memerlukan izin ulang setelah update; untuk stabilitas antar-release diperlukan identitas signing yang konsisten.
+
+### v1.0.19 — Compact capture & evidence tools
+
+- Selected Area: Ctrl/⌘+Shift+E, drag an area of the frozen screen, Enter saves to the active TC and clipboard, M opens the same annotation editor, C copies without saving, Esc cancels. Drag again to adjust the selection. Current capture engine selects the existing first/default display; multi-monitor selection is not implemented.
+- Capture + Mark: red 3px rectangle selected automatically for every new capture. Circle, arrow, text, highlight, pixelate, number, solid redact; undo/redo; Enter/Esc retained. Text is entered in toolbar before placing.
+- Evidence Gallery: preview, switch TC independently of recording, copy, edit numbered captions, annotate existing evidence, reorder in the gallery, archive. Original filenames are unchanged; ordering is stored in `.mytbc-gallery-order.json`. Archived PNG and metadata backup are in `.mytbc-trash`; original edited PNGs in `.mytbc-originals`. Historical captions are retained. Do not share hidden backups containing sensitive content.
+- Native menu bar / system tray: Hide or close window to keep shortcuts active; Open MyTBC restores workspace; Quit MyTBC exits. Finish Flow does not quit. macOS uses Accessory activation policy.
+- Permission guard, existing shortcut keys and bundle identifier remain unchanged. No stable signing or auto-start-at-login added.
+- Build test workflow runs on demand. Tag `v1.0.19` triggers release workflow; release only publishes after both installers build. Native testing required before release.

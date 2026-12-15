@@ -17,7 +17,7 @@ use std::{
   thread,
   time::Duration,
 };
-use tauri::{GlobalShortcutManager, Manager};
+use tauri::{GlobalShortcutManager, Manager, CustomMenuItem, SystemTray, SystemTrayMenu, SystemTrayMenuItem, SystemTrayEvent};
 use uuid::Uuid;
 
 // Native, non-prompting permission preflight. Resolve the screen API dynamically
@@ -364,20 +364,15 @@ fn count_png_files(folder: &Path) -> u32 {
 fn sync_captions(folder: &Path) -> Result<(), String> {
   let path = folder.join("captions.txt");
   let existing = fs::read_to_string(&path).unwrap_or_default();
-  let count = count_png_files(folder);
   let mut content = existing.clone();
-  // Preserve every existing entry and handwritten description. Only append missing numbered items.
-  let last_number = existing.lines().filter_map(|line| {
-    let trimmed = line.trim_start();
-    let (prefix, _) = trimmed.split_once('.')?;
-    if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_digit()) { return None; }
-    prefix.parse::<u32>().ok()
-  }).max().unwrap_or(0);
-  if count > last_number {
-    for n in (last_number + 1)..=count {
-      if !content.is_empty() { content.push_str("\n\n"); }
-      content.push_str(&format!("{n}."));
-    }
+  let present = caption_blocks(&existing).into_iter().filter_map(|(n,_)|n).collect::<std::collections::BTreeSet<_>>();
+  let mut steps = fs::read_dir(folder).map_err(|e|e.to_string())?.flatten()
+    .filter(|e|e.path().extension().and_then(|s|s.to_str()).map(|s|s.eq_ignore_ascii_case("png")).unwrap_or(false))
+    .filter_map(|e|parse_screenshot_step_from_name(&e.file_name().to_string_lossy())).collect::<std::collections::BTreeSet<_>>();
+  if steps.is_empty() { steps.extend(1..=count_png_files(folder)); }
+  for n in steps.difference(&present) {
+    if !content.is_empty() { content.push_str("\n\n"); }
+    content.push_str(&format!("{n}."));
   }
   if !path.exists() || content != existing {
     fs::write(path, content).map_err(|e| format!("Gagal memperbarui captions.txt: {e}"))?;
@@ -425,6 +420,10 @@ fn screenshot_sequence_base(folder: &Path) -> u32 {
     })
     .unwrap_or(0);
 
+  let archived_max = fs::read_dir(folder.join(".mytbc-trash")).ok().into_iter().flatten().flatten()
+    .filter_map(|entry|fs::read_dir(entry.path()).ok()).flatten().flatten()
+    .filter_map(|entry|parse_screenshot_step_from_name(&entry.file_name().to_string_lossy())).max().unwrap_or(0);
+  let max_numbered_step = max_numbered_step.max(archived_max);
   if max_numbered_step > 0 {
     max_numbered_step
   } else {
@@ -1859,7 +1858,7 @@ fn do_long_capture(
 }
 
 #[tauri::command]
-fn begin_mark_capture(window: tauri::Window, store: tauri::State<MarkDraftStore>, parent_folder: String, current_tc_name: String, hide_window: bool) -> Result<String, String> {
+fn begin_mark_capture(window: tauri::Window, store: tauri::State<MarkDraftStore>, parent_folder: String, current_tc_name: String, hide_window: bool, area_mode: Option<bool>) -> Result<String, String> {
   if parent_folder.trim().is_empty() || current_tc_name.trim().is_empty() { return Err("Mulai flow terlebih dahulu.".into()); }
   let session = read_session_file(Path::new(&parent_folder)).ok_or("Session tidak ditemukan.")?;
   if session.status != "recording" || session.current_tc_name != current_tc_name { return Err("TC aktif sudah berubah; ulangi capture.".into()); }
@@ -1867,14 +1866,14 @@ fn begin_mark_capture(window: tauri::Window, store: tauri::State<MarkDraftStore>
   if hide_window { let _ = window.hide(); thread::sleep(Duration::from_millis(650)); }
   let result = (|| {
     let screen = Screen::all().map_err(|e| e.to_string())?.into_iter().next().ok_or("Layar tidak ditemukan.")?;
-    let image = prepare_captured_image(capture_display_image(&screen, &std::env::temp_dir().join(format!("mytbc-mark-{}.png", Uuid::new_v4())))?, false);
+    let image = prepare_captured_image(capture_display_image(&screen, &std::env::temp_dir().join(format!("mytbc-mark-{}.png", Uuid::new_v4())))?, area_mode.unwrap_or(false));
     let mut encoded = Vec::new();
     image.write_to(&mut Cursor::new(&mut encoded), ImageOutputFormat::Png).map_err(|e| e.to_string())?;
     let data_url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(encoded));
     *store.0.lock().map_err(|_| "Editor sedang dipakai.")? = Some(MarkDraft { parent_folder, tc_name: current_tc_name, image });
     Ok(data_url)
   })();
-  if hide_window { let _ = window.show(); let _ = window.set_focus(); }
+  if hide_window && result.is_err() { let _ = window.show(); let _ = window.set_focus(); }
   result
 }
 
@@ -1885,7 +1884,7 @@ fn cancel_mark_capture(store: tauri::State<MarkDraftStore>) -> Result<(), String
 }
 
 #[tauri::command]
-fn save_mark_capture(store: tauri::State<MarkDraftStore>, rectangles: Vec<MarkRectangle>) -> Result<CaptureResult, String> {
+fn save_mark_capture(store: tauri::State<MarkDraftStore>, rectangles: Vec<MarkRectangle>, rendered_png: Option<String>, crop: Option<MarkRectangle>, copy_only: Option<bool>) -> Result<CaptureResult, String> {
   let mut guard = store.0.lock().map_err(|_| "Editor tidak tersedia.")?;
   let draft = guard.as_ref().ok_or("Tidak ada screenshot untuk disimpan.")?;
   let parent = Path::new(&draft.parent_folder);
@@ -1894,9 +1893,16 @@ fn save_mark_capture(store: tauri::State<MarkDraftStore>, rectangles: Vec<MarkRe
   let tc_folder = parent.join(&draft.tc_name);
   fs::create_dir_all(&tc_folder).map_err(|e| e.to_string())?;
   let step = screenshot_sequence_base(&tc_folder) + 1;
-  let file_name = format!("{:03}_{}_{}_mark.png", step, Local::now().format("%Y%m%d_%H%M%S_%3f"), &Uuid::new_v4().simple().to_string()[..4]);
+  let suffix = if crop.is_some() { "area" } else { "mark" };
+  let file_name = format!("{:03}_{}_{}_{}.png", step, Local::now().format("%Y%m%d_%H%M%S_%3f"), &Uuid::new_v4().simple().to_string()[..4], suffix);
   let file_path = tc_folder.join(&file_name);
-  let mut image = draft.image.to_rgba8();
+  let source = if let Some(ref r) = crop {
+    if r.width == 0 || r.height == 0 || r.x.saturating_add(r.width) > draft.image.width() || r.y.saturating_add(r.height) > draft.image.height() { return Err("Area tidak valid.".into()); }
+    draft.image.crop_imm(r.x, r.y, r.width, r.height)
+  } else { draft.image.clone() };
+  let mut image = if let Some(encoded) = rendered_png {
+    decode_editor_png(&encoded, source.dimensions())?.to_rgba8()
+  } else { source.to_rgba8() };
   let (iw, ih) = image.dimensions();
   for rect in rectangles.iter().take(500) {
     if rect.width < 2 || rect.height < 2 || rect.x >= iw || rect.y >= ih { continue; }
@@ -1912,6 +1918,12 @@ fn save_mark_capture(store: tauri::State<MarkDraftStore>, rectangles: Vec<MarkRe
         if x2 >= t { image.put_pixel(x2 - t, y, Rgba([239, 68, 68, 255])); }
       }
     }
+  }
+  if copy_only.unwrap_or(false) {
+    copy_image_to_clipboard(&DynamicImage::ImageRgba8(image))?;
+    let result = CaptureResult { tc_name: draft.tc_name.clone(), tc_folder: tc_folder.to_string_lossy().to_string(), step: session.current_step, file_name: String::new(), file_path: String::new(), timestamp: now_iso(), clipboard_copied: true, clipboard_error: None };
+    *guard = None;
+    return Ok(result);
   }
   let (clipboard_copied, clipboard_error) = save_final_image(DynamicImage::ImageRgba8(image), &file_path)?;
   let capture = CaptureResult { tc_name: draft.tc_name.clone(), tc_folder: tc_folder.to_string_lossy().to_string(), step, file_name, file_path: file_path.to_string_lossy().to_string(), timestamp: now_iso(), clipboard_copied, clipboard_error };
@@ -2058,6 +2070,153 @@ fn release_mark_editor_window(window: tauri::Window) -> Result<(), String> {
   Ok(())
 }
 
+// Evidence browser: only direct PNG children of an existing TC are accepted.
+fn evidence_folder(parent: &str, tc: &str) -> Result<PathBuf, String> {
+  if parse_tc_number(tc).is_none() || !tc.starts_with("TC") || !tc[2..].chars().all(|c| c.is_ascii_digit()) { return Err("TC tidak valid.".into()); }
+  let root = fs::canonicalize(parent).map_err(|e| e.to_string())?;
+  let folder = fs::canonicalize(root.join(tc)).map_err(|e| e.to_string())?;
+  if folder.parent() != Some(root.as_path()) || !folder.is_dir() { return Err("Folder TC tidak valid.".into()); }
+  Ok(folder)
+}
+fn evidence_file(folder: &Path, name: &str) -> Result<PathBuf, String> {
+  let path = Path::new(name);
+  if path.file_name().and_then(|n| n.to_str()) != Some(name) || !name.to_ascii_lowercase().ends_with(".png") { return Err("Nama evidence tidak valid.".into()); }
+  let file = folder.join(name);
+  if !file.is_file() || fs::symlink_metadata(&file).map_err(|e| e.to_string())?.file_type().is_symlink() { return Err("Evidence tidak tersedia.".into()); }
+  Ok(file)
+}
+fn encode_png(image: &DynamicImage) -> Result<String, String> {
+  let mut data = Vec::new();
+  image.write_to(&mut Cursor::new(&mut data), ImageOutputFormat::Png).map_err(|e| e.to_string())?;
+  Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(data)))
+}
+fn decode_editor_png(encoded: &str, expected: (u32,u32)) -> Result<DynamicImage,String> {
+  let encoded = encoded.strip_prefix("data:image/png;base64,").ok_or("Format PNG tidak valid.")?;
+  if encoded.len() > 180_000_000 { return Err("Gambar terlalu besar.".into()); }
+  let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|e| e.to_string())?;
+  let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+  if image.dimensions() != expected { return Err("Ukuran gambar berubah.".into()); }
+  Ok(image)
+}
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+struct EvidenceItem { name: String, step: Option<u32>, bytes: u64, caption: String }
+fn caption_blocks(text: &str) -> Vec<(Option<u32>,String)> {
+  let mut blocks: Vec<(Option<u32>,String)> = Vec::new();
+  for line in text.lines() {
+    let number = line.trim_start().split_once('.').and_then(|(n,_)| if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) { n.parse::<u32>().ok() } else { None });
+    if number.is_some() || blocks.is_empty() { blocks.push((number,line.to_string())); }
+    else if let Some((_, block)) = blocks.last_mut() { block.push('\n'); block.push_str(line); }
+  }
+  blocks
+}
+fn read_evidence_order(folder: &Path) -> Vec<String> {
+  fs::read_to_string(folder.join(".mytbc-gallery-order.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+#[tauri::command]
+fn list_evidence(parent_folder:String, tc_name:String) -> Result<Vec<EvidenceItem>,String> {
+  let folder = evidence_folder(&parent_folder,&tc_name)?;
+  let captions = caption_blocks(&fs::read_to_string(folder.join("captions.txt")).unwrap_or_default());
+  let order = read_evidence_order(&folder);
+  let mut items = Vec::new();
+  for entry in fs::read_dir(&folder).map_err(|e|e.to_string())?.flatten() {
+    let name = entry.file_name().to_string_lossy().to_string();
+    if evidence_file(&folder,&name).is_err() || name.starts_with('.') { continue; }
+    let step = parse_screenshot_step_from_name(&name);
+    let caption = step.and_then(|n| captions.iter().find(|(id,_)| *id == Some(n))).map(|(_,v)|v.split_once('.').map(|(_,t)|t.trim().to_string()).unwrap_or_default()).unwrap_or_default();
+    items.push(EvidenceItem { name, step, bytes: entry.metadata().map(|m|m.len()).unwrap_or(0), caption });
+  }
+  items.sort_by_key(|i| (order.iter().position(|n| n==&i.name).unwrap_or(usize::MAX), i.step.unwrap_or(u32::MAX), i.name.clone()));
+  Ok(items)
+}
+#[tauri::command]
+fn load_evidence_image(parent_folder:String, tc_name:String, name:String, thumbnail:bool) -> Result<String,String> {
+  let folder=evidence_folder(&parent_folder,&tc_name)?;
+  let image=image::open(evidence_file(&folder,&name)?).map_err(|e|e.to_string())?;
+  encode_png(&if thumbnail { image.thumbnail(220,130) } else { image })
+}
+#[tauri::command]
+fn copy_evidence(parent_folder:String, tc_name:String, name:String) -> Result<(),String> {
+  let folder=evidence_folder(&parent_folder,&tc_name)?;
+  copy_image_to_clipboard(&image::open(evidence_file(&folder,&name)?).map_err(|e|e.to_string())?)
+}
+#[tauri::command]
+fn edit_evidence_caption(parent_folder:String, tc_name:String, name:String, caption:String) -> Result<(),String> {
+  let folder=evidence_folder(&parent_folder,&tc_name)?;
+  evidence_file(&folder,&name)?;
+  let step=parse_screenshot_step_from_name(&name).ok_or("Filename tanpa nomor; edit captions.txt secara manual.")?;
+  let path=folder.join("captions.txt");
+  let old=fs::read_to_string(&path).unwrap_or_default();
+  let mut starts = Vec::new();
+  let mut offset = 0;
+  for line in old.split_inclusive('\n') {
+    if let Some((prefix,_))=line.trim_start().split_once('.') {
+      if !prefix.is_empty() && prefix.chars().all(|c|c.is_ascii_digit()) {
+        if let Ok(n)=prefix.parse::<u32>() { starts.push((n,offset)); }
+      }
+    }
+    offset+=line.len();
+  }
+  if starts.iter().filter(|(n,_)|*n==step).count()>1 {return Err("Nomor caption ganda; rapikan captions.txt dahulu.".into());}
+  let value=format!("{}. {}",step,caption.replace('\r',"").replace('\n'," ").trim());
+  let mut updated=old.clone();
+  if let Some(i)=starts.iter().position(|(n,_)|*n==step){
+    let start=starts[i].1;
+    let end=starts.get(i+1).map(|(_,o)|*o).unwrap_or(old.len());
+    let block=&old[start..end];
+    let trailing=&block[block.trim_end_matches(|c:char|c=='\n'||c=='\r').len()..];
+    updated.replace_range(start..end,&format!("{value}{trailing}"));
+  } else { if !updated.is_empty(){updated.push_str("\n\n");}updated.push_str(&value); }
+  if path.exists(){ fs::copy(&path,folder.join(format!(".captions-{}.bak",Uuid::new_v4()))).map_err(|e|e.to_string())?; }
+  let tmp=folder.join(format!(".captions-{}.tmp",Uuid::new_v4()));
+  fs::write(&tmp,updated).map_err(|e|e.to_string())?;
+  fs::rename(&tmp,path).map_err(|e|e.to_string())
+}
+#[tauri::command]
+fn reorder_evidence(parent_folder:String, tc_name:String, names:Vec<String>) -> Result<(),String> {
+  let folder=evidence_folder(&parent_folder,&tc_name)?;
+  let mut actual=list_evidence(parent_folder,tc_name)?.into_iter().map(|i|i.name).collect::<Vec<_>>();
+  let mut provided=names.clone(); actual.sort();provided.sort();
+  if actual!=provided{return Err("Daftar evidence berubah; refresh gallery.".into());}
+  write_json(&folder.join(".mytbc-gallery-order.json"),&names)
+}
+#[tauri::command]
+fn archive_evidence(parent_folder:String, tc_name:String, name:String) -> Result<(),String> {
+  let folder=evidence_folder(&parent_folder,&tc_name)?;
+  let file=evidence_file(&folder,&name)?;
+  let trash=folder.join(".mytbc-trash").join(Uuid::new_v4().to_string());
+  fs::create_dir_all(&trash).map_err(|e|e.to_string())?;
+  let parent=Path::new(&parent_folder);
+  let meta_path=metadata_path(parent,&tc_name);
+  let old_meta=fs::read(&meta_path).ok();
+  if let Some(ref bytes)=old_meta{fs::write(trash.join("metadata.json"),bytes).map_err(|e|e.to_string())?;}
+  let mut metadata=load_or_init_metadata(parent,&tc_name);
+  fs::rename(&file,trash.join(&name)).map_err(|e|e.to_string())?;
+  metadata.screenshots.retain(|i| i.file_name!=name);
+  if let Err(error)=write_json(&meta_path,&metadata){let _=fs::rename(trash.join(&name),&file);if let Some(bytes)=old_meta{let _=fs::write(&meta_path,bytes);}return Err(error);}
+  // Keep historical caption numbers and filenames stable. Session counts refresh from disk.
+  Ok(())
+}
+#[tauri::command]
+fn replace_evidence_image(parent_folder:String,tc_name:String,name:String,rendered_png:String)->Result<(),String>{
+  let folder=evidence_folder(&parent_folder,&tc_name)?;
+  let file=evidence_file(&folder,&name)?;
+  let original=image::open(&file).map_err(|e|e.to_string())?;
+  let result=decode_editor_png(&rendered_png,original.dimensions())?;
+  let backup=folder.join(".mytbc-originals");fs::create_dir_all(&backup).map_err(|e|e.to_string())?;
+  fs::copy(&file,backup.join(format!("{}-{}",Uuid::new_v4(),name))).map_err(|e|e.to_string())?;
+  let tmp=folder.join(format!(".edit-{}.tmp",Uuid::new_v4()));
+  result.save_with_format(&tmp,image::ImageFormat::Png).map_err(|e|e.to_string())?;
+  fs::rename(&tmp,&file).map_err(|e|e.to_string())?;
+  Ok(())
+}
+
+#[tauri::command]
+fn update_tray_status(app:tauri::AppHandle, recording:bool, tc_name:String, count:u32)->Result<(),String>{
+  let title=if recording{format!("Recording {tc_name} · {count} screenshots")}else{"MyTBC · Standby".into()};
+  app.tray_handle().get_item("status").set_title(title).map_err(|e|e.to_string())
+}
+
 #[tauri::command]
 fn get_shortcut_status(state: tauri::State<ShortcutRegistry>) -> Result<Vec<ShortcutStatus>, String> {
   state
@@ -2068,13 +2227,37 @@ fn get_shortcut_status(state: tauri::State<ShortcutRegistry>) -> Result<Vec<Shor
 }
 
 fn main() {
+  let mut tray_menu = SystemTrayMenu::new().add_item(CustomMenuItem::new("status", "MyTBC · Idle").disabled()).add_item(CustomMenuItem::new("open", "Open MyTBC"));
+  for (id,title) in [("shortcut-capture","Screenshot"),("shortcut-capture-mark","Capture + Mark"),("shortcut-capture-area","Selected Area"),("shortcut-capture-dual-window","Dual Window"),("shortcut-capture-long","Long Screenshot"),("tray-fullscreen","Fullscreen"),("shortcut-next-tc","Next TC"),("shortcut-mark-pending","Pending"),("shortcut-finish","Finish Flow"),("tray-gallery","Evidence Gallery")] {
+    tray_menu=tray_menu.add_item(CustomMenuItem::new(id,title));
+  }
+  tray_menu=tray_menu.add_native_item(SystemTrayMenuItem::Separator).add_item(CustomMenuItem::new("quit","Quit MyTBC"));
   tauri::Builder::default()
+    .system_tray(SystemTray::new().with_menu(tray_menu))
+    .on_system_tray_event(|app,event| {
+      if let SystemTrayEvent::MenuItemClick{id,..}=event {
+        if id=="quit" { app.exit(0); }
+        else if id=="open" || id=="tray-gallery" {
+          if let Some(window)=app.get_window("main") { let _=window.show();let _=window.unminimize();let _=window.set_focus(); }
+          if id=="tray-gallery" { let _=app.emit_all(&id,()); }
+        } else { let _=app.emit_all(&id,()); }
+      }
+    })
+    .on_window_event(|event| {
+      if let tauri::WindowEvent::CloseRequested{api,..}=event.event(){
+        api.prevent_close();
+        let _=event.window().emit("tray-close",());
+      }
+    })
     .manage(ShortcutRegistry(Mutex::new(Vec::new())))
     .manage(MarkDraftStore(Mutex::new(None)))
     .setup(|app| {
+      #[cfg(target_os="macos")]
+      app.set_activation_policy(tauri::ActivationPolicy::Accessory);
       let shortcuts = [
         ("CommandOrControl+Shift+S", "shortcut-capture"),
         ("CommandOrControl+Shift+M", "shortcut-capture-mark"),
+        ("CommandOrControl+Shift+E", "shortcut-capture-area"),
         ("CommandOrControl+Shift+A", "shortcut-capture-long"),
         ("CommandOrControl+Shift+D", "shortcut-capture-dual-window"),
         ("CommandOrControl+Shift+N", "shortcut-next-tc"),
@@ -2122,6 +2305,7 @@ fn main() {
       capture_long_screenshot,
       finish_flow,
       open_path,
+      update_tray_status, list_evidence, load_evidence_image, copy_evidence, edit_evidence_caption, reorder_evidence, archive_evidence, replace_evidence_image,
       get_shortcut_status,
       get_capture_permissions,
       request_screen_capture_permission,
