@@ -27,3 +27,51 @@
 .capture-grid{grid-template-columns:repeat(6,minmax(0,1fr))}.capture-tile{padding-inline:8px}.evidence-actions{display:flex;gap:5px}.evidence-actions button{flex:1;min-width:0;white-space:normal;font-size:10px;padding:4px}.evidence-actions button svg{display:none}
 @media(max-width:580px){.capture-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:780px){.capture-tile{padding-inline:5px}.capture-tile kbd{font-size:8px}.topbar .brand-icon{width:28px;height:28px}.header-actions{gap:4px}#hideToTrayBtn{padding-inline:6px}}
 .mark-overlay{background:var(--bg);color:var(--text)}.mark-toolbar{background:var(--panel);gap:6px;padding:8px 12px;border-bottom:1px solid var(--line)}.mark-toolbar span{color:var(--muted);min-width:120px}.mark-toolbar button{background:var(--soft);color:var(--text);padding:5px 8px;min-height:30px}.mark-toolbar #markSaveBtn{background:#245edb;color:white}.annotation-tools{display:flex;flex-wrap:wrap;align-items:center;gap:7px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line);font-size:11px}.tool-buttons{display:flex;flex-wrap:wrap;gap:4px}.tool-buttons button{font-size:11px;min-height:28px;padding:4px 7px;border:1px solid var(--line)}.tool-buttons button.active{background:var(--blue-soft);color:var(--blue);border-color:var(--blue)}.annotation-tools label{display:flex;align-items:center;gap:4px}.annotation-tools input,.annotation-tools select,.gallery-dialog select,.gallery-dialog textarea{font:inherit;background:var(--soft);color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px 6px}.annotation-tools input[type=color]{width:30px;height:28px;padding:2px}.mark-stage{align-items:center;min-height:0;background:var(--bg);padding:8px}.mark-stage canvas{display:block;max-width:100%;max-height:100%;object-fit:contain}.mark-overlay.area-mode .mark-stage{padding:0;background:#0d1118}.mark-overlay.area-mode .mark-stage canvas{box-shadow:none}.gallery-overlay{position:fixed;inset:0;display:grid;place-items:center;background:#0008;z-index:8000;padding:16px}.gallery-dialog{width:min(960px,100%);height:min(690px,100%);display:flex;flex-direction:column;gap:8px;overflow:hidden}.gallery-dialog .section-heading h2{flex:1}.gallery-body{flex:1;min-height:0;display:grid;grid-template-columns:minmax(145px,1fr) minmax(0,2.8fr);gap:12px}.gallery-list{overflow:auto;min-height:0;display:flex;flex-direction:column;gap:6px;padding-right:4px}.gallery-thumb{display:flex;flex-direction:column;align-items:stretch;white-space:normal;gap:4px;text-align:left;min-height:0;flex:none;padding:5px;border:1px solid var(--line);overflow-wrap:anywhere;font-size:10px}.gallery-thumb.active{border-color:var(--blue);background:var(--blue-soft)}.gallery-thumb img{width:100%;height:80px;object-fit:contain;background:var(--bg);border-radius:4px}.gallery-detail{display:flex;flex-direction:column;min-height:0;gap:7px;overflow:auto}.gallery-preview{flex:1;min-height:110px;background:var(--soft);border:1px solid var(--line);border-radius:6px;display:grid;place-items:center;overflow:hidden}.gallery-preview img{width:100%;height:100%;min-height:0;max-height:100%;object-fit:contain}.gallery-detail label{display:grid;gap:3px;font-size:11px}.gallery-dialog textarea{resize:vertical;width:100%;min-height:45px}.gallery-actions{display:flex;gap:5px;flex-wrap:wrap}.gallery-actions button{font-size:11px}.gallery-dialog .section-heading{margin:0}.mark-overlay~.toast{z-index:11000}.toast{z-index:12000}
+
+/* Recent Evidence: compact list, independent scrolling, existing theme tokens. */
+.recent-evidence-list{flex:1;min-height:0;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain}
+.recent-row{display:flex;align-items:center;gap:7px;padding:5px 0;border-bottom:1px solid var(--line);min-width:0}
+.recent-row:last-child{border-bottom:0}
+.recent-preview{position:relative;flex:0 0 64px;width:64px;height:40px;min-height:0;overflow:hidden;border:1px solid var(--line);background:var(--soft);padding:0;border-radius:5px}
+.recent-preview img{display:block;width:100%;height:100%;object-fit:contain}
+.recent-preview img:not([src]){display:none}
+.recent-placeholder{position:absolute;font-size:9px;color:var(--muted);font-weight:600}
+.recent-detail{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:3px 0;border:0;background:transparent;text-align:left;overflow:hidden}
+.recent-detail strong{display:flex;align-items:center;gap:5px;max-width:100%;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.recent-latest{font-weight:600;font-size:9px;color:var(--blue)}
+.recent-sub{display:block;max-width:100%;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;font-size:10px;font-weight:400;color:var(--muted)}
+.recent-copy{flex:none;width:28px;min-height:28px;padding:4px}
+.recent-copy svg{width:14px;height:14px}
+.recent-empty{color:var(--muted);font-size:11px;padding:7px 0;overflow-wrap:anywhere}
+.recent-summary{flex:none;font-size:10px;color:var(--muted);padding-top:4px;min-height:0}
+.recent-summary:empty{display:none}
+.evidence-panel .evidence-actions{flex:none}
+#recentEvidenceCount{white-space:nowrap;letter-spacing:.025em}
+@media(min-width:581px) and (max-height:720px){.recent-preview{width:52px;flex-basis:52px;height:33px}.recent-row{padding:4px 0;gap:5px}.recent-summary{font-size:9px;padding-top:2px}}
+@media(max-width:580px){.recent-evidence-list{max-height:255px;min-height:42px}}
+/* Give Recent Evidence the full height of the lower workspace. Keep App update
+   visible beneath Test cases instead of competing for the evidence list height. */
+@media(min-width:581px){
+  .bottom-grid{grid-template-rows:minmax(0,1fr) auto}
+  .side-stack{display:contents}
+  .cases-panel{grid-column:1;grid-row:1;min-height:0}
+  .update-panel{grid-column:1;grid-row:2;min-height:0}
+  .evidence-panel{grid-column:2;grid-row:1 / span 2}
+  .update-panel{display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px}
+  .update-panel .section-heading{flex:1 1 90px;margin:0;justify-content:flex-start}
+  .update-panel p{flex:1 1 100%;max-height:28px;order:3}
+  .update-actions{margin:0;justify-content:flex-end}
+}
+@media(min-width:581px) and (max-height:800px){
+  .recent-preview{width:54px;flex-basis:54px;height:30px}
+  .recent-row{padding:3px 0;gap:5px}
+  .recent-detail{padding:0;gap:0}
+}
+@media(min-width:581px) and (max-height:800px){
+  .recent-preview{height:26px}
+  .recent-row{padding:1px 0}
+  .recent-detail strong,.recent-sub{line-height:1.15}
+  .recent-copy{min-height:24px;width:25px;padding:3px}
+  .update-panel{padding-block:7px}
+  .update-panel p{max-height:15px;white-space:nowrap;overflow:auto}
+}

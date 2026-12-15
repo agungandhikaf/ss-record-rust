@@ -41,7 +41,6 @@ const elements = {
   finishShortcut: document.querySelector('#finishShortcut'),
   shortcutWarning: document.querySelector('#shortcutWarning'),
   lastCapturePanel: document.querySelector('#lastCapturePanel'),
-  lastCaptureText: document.querySelector('#lastCaptureText'),
   appVersion: document.querySelector('#appVersion'),
   updateStatusText: document.querySelector('#updateStatusText'),
   checkUpdateBtn: document.querySelector('#checkUpdateBtn'),
@@ -132,7 +131,8 @@ function allButtons() {
     elements.checkUpdateBtn,
     elements.downloadUpdateBtn,
     elements.openReleaseBtn,
-    ...elements.tcList.querySelectorAll('button')
+    ...elements.tcList.querySelectorAll('button'),
+    ...document.querySelectorAll('#recentEvidenceList button')
   ].filter(Boolean);
 }
 
@@ -453,17 +453,7 @@ function render() {
     elements.shortcutWarning.classList.add('hidden');
   }
 
-  if (state.lastCapture?.filePath) {
-    const clipboardText = state.lastCapture.clipboardCopied
-      ? ' • Clipboard OK'
-      : state.lastCapture.clipboardError
-        ? ' • Clipboard gagal'
-        : '';
-    elements.lastCaptureText.textContent = `${state.lastCapture.tcName} - Step ${state.lastCapture.step}: ${state.lastCapture.fileName}${clipboardText}`;
-    elements.lastCapturePanel.classList.remove('hidden');
-  } else {
-    elements.lastCaptureText.textContent = 'Belum ada screenshot dalam sesi ini.';
-  }
+  void refreshRecentEvidence();
 
   elements.appVersion.textContent = state.appVersion || '-';
   document.querySelector('#versionTop').textContent = `v${state.appVersion || '-'}`;
@@ -580,6 +570,8 @@ async function refreshSession() {
   const restored = await invoke('read_session', { parentFolder: state.parentFolder });
   state = { ...state, ...restored };
   showToast('TC List diperbarui.');
+  recentKey = null;
+  recentThumbs.clear();
   render();
 }
 
@@ -643,6 +635,110 @@ async function captureScreenshot(options = {}) {
 
 // The same pixel-space canvas is used by Capture + Mark, Selected Area and gallery edits.
 const $ = selector => document.querySelector(selector);
+// Recent evidence is read from the active TC, not from the last capture event.
+let recentKey = null;
+let recentGeneration = 0;
+let recentThumbs = new Map();
+let recentScope = '';
+const RECENT_LIMIT = 5;
+
+function recentMode(name) {
+  if (/_area(?:_mark)?\.png$/i.test(name)) return 'Selected Area';
+  if (/_mark\.png$/i.test(name)) return 'Capture + Mark';
+  if (/_dual(?:_window)?\.png$/i.test(name)) return 'Dual Window';
+  if (/_long\.png$/i.test(name)) return 'Long Screenshot';
+  if (/_fullscreen\.png$/i.test(name)) return 'Fullscreen';
+  return 'Screenshot';
+}
+
+async function refreshRecentEvidence(force = false) {
+  const { parentFolder, currentTcName: tcName, currentStep } = state;
+  const scope = JSON.stringify([parentFolder, tcName]);
+  const capture = state.lastCapture;
+  const key = JSON.stringify([scope, currentStep, capture?.tcName === tcName ? capture?.fileName : '']);
+  if (!force && recentKey === key) return;
+  recentKey = key;
+  const gen = ++recentGeneration;
+  if (scope !== recentScope || force) recentThumbs.clear();
+  recentScope = scope;
+  const list = $('#recentEvidenceList'), count = $('#recentEvidenceCount'), summary = $('#recentEvidenceSummary');
+  const gallery = $('#galleryBtn');
+  const message = (text) => {
+    const p = document.createElement('p');
+    p.className = 'recent-empty'; p.textContent = text; list.replaceChildren(p);
+  };
+  count.textContent = tcName || 'LATEST';
+  summary.textContent = '';
+  gallery.textContent = 'View evidence';
+  list.setAttribute('aria-busy', 'false');
+  if (!parentFolder || !tcName) {
+    message('Pilih TC untuk melihat screenshot.');
+    return;
+  }
+  const args = { parentFolder, tcName };
+  list.setAttribute('aria-busy', 'true');
+  message('Memuat evidence…');
+  try {
+    const items = await invoke('list_evidence', args);
+    if (gen !== recentGeneration) return;
+    // Capture sequence, independent of manual Gallery ordering. Unnumbered PNGs last.
+    const sorted = [...items].sort((a,b) => (b.step ?? -1) - (a.step ?? -1) || b.name.localeCompare(a.name));
+    const recent = sorted.slice(0, RECENT_LIMIT);
+    count.textContent = `${tcName} · ${items.length} SS`;
+    gallery.textContent = `View evidence (${items.length})`;
+    if (!recent.length) { message('Belum ada screenshot pada TC ini.'); return; }
+    summary.textContent = `Menampilkan ${recent.length} dari ${items.length} screenshot`;
+    list.replaceChildren();
+    const names = new Set(recent.map(item => item.name));
+    for (const name of recentThumbs.keys()) if (!names.has(name)) recentThumbs.delete(name);
+    const entries = [];
+    for (const [index,item] of recent.entries()) {
+      const row = document.createElement('div'); row.className = 'recent-row';
+      const preview = document.createElement('button'); preview.type = 'button'; preview.className = 'recent-preview';
+      preview.title = `Preview ${item.name}`; preview.setAttribute('aria-label',preview.title);
+      const img = document.createElement('img'); img.alt = ''; img.decoding = 'async';
+      const placeholder = document.createElement('span'); placeholder.className = 'recent-placeholder'; placeholder.textContent = 'PNG';
+      preview.append(placeholder,img);
+      const detail = document.createElement('button'); detail.type = 'button'; detail.className = 'recent-detail'; detail.title = item.name;
+      const title = document.createElement('strong'); title.textContent = item.step != null ? `Step ${item.step}` : item.name;
+      if (index === 0) { const latest = document.createElement('span'); latest.className = 'recent-latest'; latest.textContent = 'Latest'; title.append(latest); }
+      const sub = document.createElement('span'); sub.className = 'recent-sub'; sub.textContent = `${recentMode(item.name)} · ${Math.max(1,Math.round(item.bytes/1024))} KB`;
+      detail.append(title,sub);
+      const open = () => {
+        if (busy || folderPickerBusy || markActive || galleryOpen || gen !== recentGeneration) return;
+        void openGallery(item.name).catch(editorError);
+      };
+      preview.onclick = detail.onclick = open;
+      const copy = document.createElement('button'); copy.type = 'button'; copy.className = 'secondary-btn recent-copy';
+      copy.title = `Copy ${item.name}`; copy.setAttribute('aria-label',copy.title);
+      copy.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>';
+      copy.onclick = () => {
+        if (gen !== recentGeneration) return;
+        void runAction(() => invoke('copy_evidence',{...args,name:item.name}), 'Screenshot copied to clipboard.');
+      };
+      row.append(preview,detail,copy); list.append(row);
+      entries.push({item,img,placeholder});
+    }
+    // Load only five small thumbnails, sequentially; discard stale results on TC changes.
+    for (const {item,img,placeholder} of entries) {
+      if (gen !== recentGeneration) return;
+      try {
+        let data = recentThumbs.get(item.name);
+        if (!data) data = await invoke('load_evidence_image',{...args,name:item.name,thumbnail:true});
+        if (gen !== recentGeneration) return;
+        recentThumbs.set(item.name,data); img.src = data; placeholder.hidden = true;
+      } catch (_) { if (gen === recentGeneration) placeholder.textContent = 'PNG'; }
+    }
+  } catch (error) {
+    if (gen !== recentGeneration) return;
+    message('Gagal memuat evidence. Klik Refresh TC untuk mencoba lagi.');
+    console.warn('Recent evidence:',error);
+    recentKey = null;
+  } finally {
+    if (gen === recentGeneration) list.setAttribute('aria-busy','false');
+  }
+}
+
 let markActive=false, markSaving=false, markImage=null, markRects=[], markRedo=[], markStart=null, markPreview=null;
 let areaMode=false, areaSelection=null, editorCrop=null, editorWasVisible=true, editorFullscreen=false, editingEvidence=null;
 let galleryOpen=false, galleryBusy=false, galleryItems=[], gallerySelected=null, galleryGeneration=0;
@@ -673,11 +769,11 @@ async function beginMarkCapture(hideWindow=false,selectArea=false){if(markActive
 async function areaToMark(){if(!areaMode||!validArea()||markSaving)return;editorCrop={...areaSelection};const c=document.createElement('canvas');c.width=editorCrop.width;c.height=editorCrop.height;c.getContext('2d').drawImage(markImage,editorCrop.x,editorCrop.y,editorCrop.width,editorCrop.height,0,0,c.width,c.height);setImage(c);areaMode=false;resetTools();configureEditorMode();redrawMarks();if(editorFullscreen){await appWindow.setFullscreen(false);editorFullscreen=false;}}
 async function closeEditor(){markActive=false;markImage=null;markPreview=null;markStart=null;elements.markEditor.classList.add('hidden');if(editorFullscreen){await appWindow.setFullscreen(false).catch(()=>{});editorFullscreen=false;}await invoke('release_mark_editor_window').catch(()=>{});if(!editorWasVisible)await appWindow.hide().catch(()=>{});}
 async function cancelMarkCapture(){if(!markActive||markSaving)return;markSaving=true;try{if(!editingEvidence)await invoke('cancel_mark_capture');await closeEditor();}catch(e){editorError(e);}finally{markSaving=false;editingEvidence=null;}}
-async function saveMarkCapture(copyOnly=false){if(!markActive||markSaving||(areaMode&&!validArea()))return;markSaving=true;elements.markSaveBtn.disabled=true;try{markPreview=null;markStart=null;redrawMarks();let result;if(editingEvidence){await invoke('replace_evidence_image',{...editingEvidence,renderedPng:elements.markCanvas.toDataURL('image/png')});await closeEditor();editingEvidence=null;await refreshGallery();showToast('Evidence updated. Original backed up.');return;}result=await invoke('save_mark_capture',{rectangles:[],renderedPng:areaMode?null:elements.markCanvas.toDataURL('image/png'),crop:areaMode?areaSelection:editorCrop,copyOnly});await closeEditor();if(!copyOnly){const restored=await invoke('read_session',{parentFolder:state.parentFolder});state={...state,...restored,lastCapture:result};render();}const message=copyOnly?'Screenshot copied':`Screenshot tersimpan: ${result.fileName}${result.clipboardCopied?' • Clipboard OK':' • Clipboard gagal'}`;showToast(message);await notifyUser('MyTBC',message);}catch(e){editorError(e);}finally{markSaving=false;elements.markSaveBtn.disabled=false;}}
+async function saveMarkCapture(copyOnly=false){if(!markActive||markSaving||(areaMode&&!validArea()))return;markSaving=true;elements.markSaveBtn.disabled=true;try{markPreview=null;markStart=null;redrawMarks();let result;if(editingEvidence){await invoke('replace_evidence_image',{...editingEvidence,renderedPng:elements.markCanvas.toDataURL('image/png')});await closeEditor();editingEvidence=null;await refreshGallery();void refreshRecentEvidence(true);showToast('Evidence updated. Original backed up.');return;}result=await invoke('save_mark_capture',{rectangles:[],renderedPng:areaMode?null:elements.markCanvas.toDataURL('image/png'),crop:areaMode?areaSelection:editorCrop,copyOnly});await closeEditor();if(!copyOnly){const restored=await invoke('read_session',{parentFolder:state.parentFolder});state={...state,...restored,lastCapture:result};render();}const message=copyOnly?'Screenshot copied':`Screenshot tersimpan: ${result.fileName}${result.clipboardCopied?' • Clipboard OK':' • Clipboard gagal'}`;showToast(message);await notifyUser('MyTBC',message);}catch(e){editorError(e);}finally{markSaving=false;elements.markSaveBtn.disabled=false;}}
 function configureMarkEditor(){const canvas=elements.markCanvas;for(const [tool,label,key] of markTools){const b=document.createElement('button');b.type='button';b.dataset.tool=tool;b.textContent=`${label} (${key})`;b.onclick=()=>setMarkTool(tool);$('#toolButtons').append(b);}canvas.addEventListener('pointerdown',e=>{if(!markActive||markSaving||e.button!==0)return;markStart=point(e);canvas.setPointerCapture(e.pointerId);if(areaMode)areaSelection=null;});canvas.addEventListener('pointermove',e=>{if(!markStart)return;if(areaMode)areaSelection=rectangle(markStart,point(e));else markPreview=annotation(markStart,point(e));redrawMarks();});canvas.addEventListener('pointerup',e=>{if(!markStart)return;if(areaMode)areaSelection=rectangle(markStart,point(e));else{const r=annotation(markStart,point(e));if(r.tool==='number'||(r.tool==='text'&&r.text.trim())||r.width>=4||r.height>=4){markRects.push(r);markRedo=[];}}markStart=null;markPreview=null;redrawMarks();});canvas.addEventListener('pointercancel',()=>{markStart=null;markPreview=null;redrawMarks();});const undo=()=>{if(markRects.length)markRedo.push(markRects.pop());redrawMarks();};const redo=()=>{if(markRedo.length)markRects.push(markRedo.pop());redrawMarks();};$('#markUndoBtn').onclick=undo;$('#markRedoBtn').onclick=redo;$('#areaMarkBtn').onclick=()=>areaToMark().catch(editorError);$('#markCopyBtn').onclick=()=>saveMarkCapture(true);elements.markSaveBtn.onclick=()=>saveMarkCapture();elements.markCancelBtn.onclick=cancelMarkCapture;document.addEventListener('keydown',e=>{if(!markActive||markSaving)return;const k=e.key.toLowerCase(),mod=isMac?e.metaKey:e.ctrlKey;if(e.key==='Escape'){e.preventDefault();cancelMarkCapture();return;}if(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))return;if(mod&&k==='z'&&!areaMode){e.preventDefault();e.shiftKey?redo():undo();}else if(e.key==='Enter'&&!e.repeat){e.preventDefault();saveMarkCapture();}else if(!mod&&!e.altKey&&areaMode){if(k==='m'){e.preventDefault();areaToMark().catch(editorError);}if(k==='c'){e.preventDefault();saveMarkCapture(true);}}else if(!mod&&!e.altKey){const t=markTools.find(t=>t[2].toLowerCase()===k);if(t){e.preventDefault();setMarkTool(t[0]);}}},true);}
 function galleryArgs(name=gallerySelected){return {parentFolder:state.parentFolder,tcName:$('#galleryTc').value,name};}
 function closeGallery(){galleryGeneration++;galleryOpen=false;$('#galleryOverlay').classList.add('hidden');$('#galleryImage').removeAttribute('src');}
-async function openGallery(){if(!state.parentFolder||!state.tcList?.length||markActive)return;galleryOpen=true;$('#galleryOverlay').classList.remove('hidden');const select=$('#galleryTc');select.replaceChildren();for(const tc of state.tcList){const opt=document.createElement('option');opt.value=tc.tcName;opt.textContent=tc.tcName;select.append(opt);}if(state.tcList.some(t=>t.tcName===state.currentTcName))select.value=state.currentTcName;gallerySelected=null;await refreshGallery();}
+async function openGallery(preferredName=null){if(!state.parentFolder||!state.tcList?.length||markActive)return;galleryOpen=true;$('#galleryOverlay').classList.remove('hidden');const select=$('#galleryTc');select.replaceChildren();for(const tc of state.tcList){const opt=document.createElement('option');opt.value=tc.tcName;opt.textContent=tc.tcName;select.append(opt);}if(state.tcList.some(t=>t.tcName===state.currentTcName))select.value=state.currentTcName;gallerySelected=preferredName;await refreshGallery();}
 async function refreshGallery(){const gen=++galleryGeneration,args=galleryArgs();$('#galleryStatus').textContent='Loading evidence…';galleryItems=await invoke('list_evidence',args);if(gen!==galleryGeneration)return;const list=$('#galleryList');list.replaceChildren();if(!galleryItems.some(i=>i.name===gallerySelected))gallerySelected=galleryItems[0]?.name||null;const entries=[];for(const item of galleryItems){const b=document.createElement('button'),img=document.createElement('img'),span=document.createElement('span');b.className='gallery-thumb';b.dataset.name=item.name;img.alt='';span.textContent=item.name;b.append(img,span);b.onclick=()=>{if(!galleryBusy)selectEvidence(item.name).catch(editorError);};list.append(b);entries.push([img,item.name]);}$('#galleryStatus').textContent=`${galleryItems.length} screenshots`;await selectEvidence(gallerySelected);void(async()=>{for(const [img,name] of entries){if(gen!==galleryGeneration)return;try{const data=await invoke('load_evidence_image',{...args,name,thumbnail:true});if(gen===galleryGeneration)img.src=data;}catch(_){img.alt='Preview unavailable';}}})();}
 let selectionGeneration=0;
 async function selectEvidence(name){const gen=++selectionGeneration;gallerySelected=name;const item=galleryItems.find(i=>i.name===name);for(const b of $('#galleryList').children)b.classList.toggle('active',b.dataset.name===name);$('#galleryCaption').value=item?.caption||'';$('#galleryImage').removeAttribute('src');$('#galleryInfo').textContent=item?`${item.name} · ${Math.round(item.bytes/1024)} KB`:'No evidence';for(const id of ['galleryCaptionSave','galleryCopy','galleryEdit','galleryDelete','galleryUp','galleryDown'])$('#'+id).disabled=!item;$('#galleryCaptionSave').disabled=!item?.step;$('#galleryUp').disabled=!item||galleryItems[0]===item;$('#galleryDown').disabled=!item||galleryItems.at(-1)===item;if(item){const data=await invoke('load_evidence_image',{...galleryArgs(name),thumbnail:false});if(gen===selectionGeneration&&galleryOpen)$('#galleryImage').src=data;}}
