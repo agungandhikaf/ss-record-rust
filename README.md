@@ -196,3 +196,11 @@ Catatan migrasi: karena nama aplikasi dan identifier berubah, Windows/macOS bisa
 - Menu Evidence menampilkan capture terakhir dari state sesi saat ini dan tombol membuka folder TC/parent. Ini bukan galeri seluruh PNG; untuk seluruh file gunakan Open Current TC.
 - File yang berubah: `index.html`, `src/main.js`, `src/styles.css`, `README.md`. Update ini dikemas sebagai ZIP patch berisi file berubah saja (path relatif dari root project).
 - Pengujian: `npm ci && npm run dev`, cek perpindahan menu, persistensi light/dark setelah restart, shortcut global saat browser fokus, flow start/next/pending/finish/resume, semua mode capture, mark editor, captions.txt, serta halaman Update.
+
+## Redesign V3 — Compact Workspace (draft)
+
+- Satu halaman tanpa sidebar: parent folder, lima mode capture, active flow, daftar TC, recent evidence, dan update.
+- Daftar TC menggunakan scroll internal; ukuran default window 980 × 740 dan minimum tetap 680 × 620.
+- Shortcut tersedia melalui popover di header; pilihan Light/Dark tetap menggunakan `mytbc-theme-v2`.
+- Command Tauri, backend Rust, global shortcut, format evidence, dan versi aplikasi tetap sama (1.0.18).
+- Validasi desain dilakukan di Chromium dengan data simulasi; build dan pengujian capture native pada Windows/macOS belum dilakukan.

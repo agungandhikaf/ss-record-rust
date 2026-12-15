@@ -418,6 +418,7 @@ function renderTcList() {
 
 function render() {
   elements.parentFolder.textContent = state.parentFolder || 'Belum dipilih';
+  elements.parentFolder.title = state.parentFolder || 'Belum dipilih';
   elements.currentTc.textContent = state.currentTcName || '-';
   elements.capturedCount.textContent = String(state.currentStep || 0);
 
@@ -466,10 +467,7 @@ function render() {
   document.querySelector('#flowStatusMini').className = `state-dot ${flowUi.key}`;
   document.querySelector('#overviewTcSummary').textContent = Array.isArray(state.tcList) && state.tcList.length
     ? `${state.tcList.length} test cases · ${state.tcList.filter(item => item.status === 'pending').length} pending · Current: ${state.currentTcName || '-'}`
-    : 'Belum ada test case. Pilih parent folder pada Settings, lalu Start Flow.';
-  document.querySelector('#recentEvidenceDetails').textContent = state.lastCapture?.filePath
-    ? `${state.lastCapture.fileName} — ${state.lastCapture.tcName} / Step ${state.lastCapture.step}`
-    : 'Belum ada screenshot dalam sesi ini.';
+    : 'Pilih parent folder untuk mulai.';
   document.querySelector('#captureShortcutSettings').textContent = state.shortcuts.capture;
 
 
@@ -950,7 +948,7 @@ async function openLatestRelease() {
   await openExternal(state.updateInfo?.releaseUrl || GITHUB_RELEASES_URL);
 }
 
-function configureDashboardV2() {
+function configureWorkspace() {
   const storageKey = 'mytbc-theme-v2';
   const applyTheme = (theme) => {
     const mode = theme === 'dark' ? 'dark' : 'light';
@@ -964,22 +962,12 @@ function configureDashboardV2() {
   applyTheme(initialTheme);
   const toggleTheme = () => applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
   document.querySelector('#themeToggle').addEventListener('click', toggleTheme);
-  document.querySelector('#themeToggleSettings').addEventListener('click', toggleTheme);
-  const showPage = (name) => {
-    document.querySelectorAll('.view-page').forEach(page => page.classList.toggle('hidden', page.id !== `page-${name}`));
-    document.querySelectorAll('[data-page]').forEach(button => {
-      const selected = button.dataset.page === name;
-      button.classList.toggle('active', selected);
-      if (selected) button.setAttribute('aria-current', 'page');
-      else button.removeAttribute('aria-current');
-    });
-  };
-  document.querySelectorAll('[data-page]').forEach(button => button.addEventListener('click', () => showPage(button.dataset.page)));
-  document.querySelector('#viewAllBtn').addEventListener('click', () => showPage('evidence'));
-  document.querySelector('#viewCasesBtn').addEventListener('click', () => showPage('cases'));
-  document.querySelector('#openParentSettingsBtn').addEventListener('click', () => {
-    if (state.parentFolder) runAction(() => invoke('open_path', { path: state.parentFolder }));
-    else showToast('Pilih parent folder lebih dulu.');
+  const help = document.querySelector('.help');
+  document.addEventListener('click', (event) => {
+    if (help.open && !help.contains(event.target)) help.open = false;
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && help.open) help.open = false;
   });
 }
 
@@ -1030,7 +1018,7 @@ async function registerShortcutListeners() {
 }
 
 async function initApp() {
-  configureDashboardV2();
+  configureWorkspace();
   registerButtonHandlers();
   configureMarkEditor();
   registerShortcutListeners();
