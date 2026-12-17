@@ -5,6 +5,7 @@ import { open as openDialog } from '@tauri-apps/api/dialog';
 import { getVersion } from '@tauri-apps/api/app';
 import { open as openExternal } from '@tauri-apps/api/shell';
 import { fetch as tauriFetch, ResponseType } from '@tauri-apps/api/http';
+import { configureCaptureNotification, dismissCaptureNotification, showCaptureNotification, notifyCapture } from './capture-toast-settings.js';
 
 const elements = {
   statusBadge: document.querySelector('#statusBadge'),
@@ -99,15 +100,15 @@ function showToast(message, type = 'info') {
   toastTimer = window.setTimeout(() => elements.toast.classList.add('hidden'), 3600);
 }
 
-// Feedback ringan saat window sedang diminimize: browser notification dipakai sebagai fallback OS notification.
+// Do not use native notifications: they can remain on-screen during the next capture.
 async function notifyUser(title, body) {
-  try {
-    if (!('Notification' in window)) return;
-    if (Notification.permission === 'default') await Notification.requestPermission();
-    if (Notification.permission === 'granted') new Notification(title, { body });
-  } catch (_) {
-    // Notification bukan fitur utama. Kalau gagal, toast aplikasi tetap cukup.
-  }
+  await showCaptureNotification({ title, body, error: title === 'MyTBC' });
+}
+
+async function prepareCaptureNotification() {
+  window.clearTimeout(toastTimer);
+  elements.toast.classList.add('hidden');
+  await dismissCaptureNotification();
 }
 
 function allButtons() {
@@ -505,7 +506,7 @@ function render() {
 }
 
 async function runAction(action, successMessage) {
-  if (!appReady || busy || folderPickerBusy || markActive || galleryOpen) return null;
+  if (!appReady || busy || folderPickerBusy || markActive || markSaving || galleryOpen) return null;
   setBusy(true);
   try {
     const result = await action();
@@ -590,6 +591,7 @@ async function startFlow() {
 
 async function captureScreenshot(options = {}) {
   if (!state.parentFolder || state.status !== 'recording') return;
+  await prepareCaptureNotification();
   await checkBeforeCapture();
 
   const legacyHideWindow = typeof options === 'boolean' ? options : false;
@@ -623,14 +625,12 @@ async function captureScreenshot(options = {}) {
 
   if (capture.clipboardCopied) {
     showToast(`Screenshot tersimpan & masuk clipboard: ${capture.fileName}`);
-    await notifyUser('Screenshot tersimpan', `${capture.tcName} - Step ${capture.step} sudah masuk clipboard.`);
   } else if (capture.clipboardError) {
     showToast(`Screenshot tersimpan, tapi clipboard gagal. ${capture.fileName}`);
-    await notifyUser('Screenshot tersimpan', `Clipboard gagal: ${capture.clipboardError}`);
   } else {
     showToast(`Screenshot tersimpan: ${capture.fileName}`);
-    await notifyUser('Screenshot tersimpan', `${capture.tcName} - Step ${capture.step}`);
   }
+  await notifyCapture(capture);
 }
 
 // The same pixel-space canvas is used by Capture + Mark, Selected Area and gallery edits.
@@ -765,11 +765,11 @@ function validArea(){return areaSelection?.width>=4&&areaSelection?.height>=4;}
 async function decodeImage(data){const img=new Image();img.src=data;await img.decode();return img;}
 function configureEditorMode(){elements.markEditor.classList.toggle('area-mode',areaMode);$('#annotationTools').classList.toggle('hidden',areaMode);$('#areaControls').classList.toggle('hidden',!areaMode);$('#markUndoBtn').classList.toggle('hidden',areaMode);$('#markRedoBtn').classList.toggle('hidden',areaMode);$('#markCopyBtn').classList.toggle('hidden',!!editingEvidence);$('#editorTitle').textContent=areaMode?'Selected Area':editingEvidence?'Edit evidence':'Capture + Mark';$('#editorHint').textContent=areaMode?'Drag untuk memilih area; drag ulang untuk mengubah.':'Drag • Ctrl/⌘+Z Undo • Ctrl/⌘+Shift+Z Redo';elements.markSaveBtn.disabled=false;$('#markCopyBtn').disabled=false;}
 function setImage(img){markImage=img;elements.markCanvas.width=img.naturalWidth||img.width;elements.markCanvas.height=img.naturalHeight||img.height;}
-async function beginMarkCapture(hideWindow=false,selectArea=false){if(markActive||markSaving||!state.parentFolder||state.status!=='recording')return;await checkBeforeCapture();editorWasVisible=await appWindow.isVisible();editorFullscreen=false;editingEvidence=null;areaMode=selectArea;areaSelection=null;editorCrop=null;resetTools();try{const data=await invoke('begin_mark_capture',{parentFolder:state.parentFolder,currentTcName:state.currentTcName,hideWindow:editorWasVisible&&(hideWindow||await appWindow.isFocused().catch(()=>false)),areaMode:selectArea});setImage(await decodeImage(data));markActive=true;configureEditorMode();redrawMarks();elements.markEditor.classList.remove('hidden');await invoke('present_mark_editor_window');if(selectArea){await appWindow.setFullscreen(true);editorFullscreen=true;}}catch(error){markActive=false;elements.markEditor.classList.add('hidden');markImage=null;await invoke('cancel_mark_capture').catch(()=>{});await invoke('release_mark_editor_window').catch(()=>{});if(editorWasVisible)await appWindow.show().catch(()=>{});else await appWindow.hide().catch(()=>{});throw error;}}
+async function beginMarkCapture(hideWindow=false,selectArea=false){if(markActive||markSaving||!state.parentFolder||state.status!=='recording')return;await prepareCaptureNotification();await checkBeforeCapture();editorWasVisible=await appWindow.isVisible();editorFullscreen=false;editingEvidence=null;areaMode=selectArea;areaSelection=null;editorCrop=null;resetTools();try{const data=await invoke('begin_mark_capture',{parentFolder:state.parentFolder,currentTcName:state.currentTcName,hideWindow:editorWasVisible&&(hideWindow||await appWindow.isFocused().catch(()=>false)),areaMode:selectArea});setImage(await decodeImage(data));markActive=true;configureEditorMode();redrawMarks();elements.markEditor.classList.remove('hidden');await invoke('present_mark_editor_window');if(selectArea){await appWindow.setFullscreen(true);editorFullscreen=true;}}catch(error){markActive=false;elements.markEditor.classList.add('hidden');markImage=null;await invoke('cancel_mark_capture').catch(()=>{});await invoke('release_mark_editor_window').catch(()=>{});if(editorWasVisible)await appWindow.show().catch(()=>{});else await appWindow.hide().catch(()=>{});throw error;}}
 async function areaToMark(){if(!areaMode||!validArea()||markSaving)return;editorCrop={...areaSelection};const c=document.createElement('canvas');c.width=editorCrop.width;c.height=editorCrop.height;c.getContext('2d').drawImage(markImage,editorCrop.x,editorCrop.y,editorCrop.width,editorCrop.height,0,0,c.width,c.height);setImage(c);areaMode=false;resetTools();configureEditorMode();redrawMarks();if(editorFullscreen){await appWindow.setFullscreen(false);editorFullscreen=false;}}
 async function closeEditor(){markActive=false;markImage=null;markPreview=null;markStart=null;elements.markEditor.classList.add('hidden');if(editorFullscreen){await appWindow.setFullscreen(false).catch(()=>{});editorFullscreen=false;}await invoke('release_mark_editor_window').catch(()=>{});if(!editorWasVisible)await appWindow.hide().catch(()=>{});}
 async function cancelMarkCapture(){if(!markActive||markSaving)return;markSaving=true;try{if(!editingEvidence)await invoke('cancel_mark_capture');await closeEditor();}catch(e){editorError(e);}finally{markSaving=false;editingEvidence=null;}}
-async function saveMarkCapture(copyOnly=false){if(!markActive||markSaving||(areaMode&&!validArea()))return;markSaving=true;elements.markSaveBtn.disabled=true;try{markPreview=null;markStart=null;redrawMarks();let result;if(editingEvidence){await invoke('replace_evidence_image',{...editingEvidence,renderedPng:elements.markCanvas.toDataURL('image/png')});await closeEditor();editingEvidence=null;await refreshGallery();void refreshRecentEvidence(true);showToast('Evidence updated. Original backed up.');return;}result=await invoke('save_mark_capture',{rectangles:[],renderedPng:areaMode?null:elements.markCanvas.toDataURL('image/png'),crop:areaMode?areaSelection:editorCrop,copyOnly});await closeEditor();if(!copyOnly){const restored=await invoke('read_session',{parentFolder:state.parentFolder});state={...state,...restored,lastCapture:result};render();}const message=copyOnly?'Screenshot copied':`Screenshot tersimpan: ${result.fileName}${result.clipboardCopied?' • Clipboard OK':' • Clipboard gagal'}`;showToast(message);await notifyUser('MyTBC',message);}catch(e){editorError(e);}finally{markSaving=false;elements.markSaveBtn.disabled=false;}}
+async function saveMarkCapture(copyOnly=false){if(!markActive||markSaving||(areaMode&&!validArea()))return;markSaving=true;elements.markSaveBtn.disabled=true;try{markPreview=null;markStart=null;redrawMarks();let result;if(editingEvidence){await invoke('replace_evidence_image',{...editingEvidence,renderedPng:elements.markCanvas.toDataURL('image/png')});await closeEditor();editingEvidence=null;await refreshGallery();void refreshRecentEvidence(true);showToast('Evidence updated. Original backed up.');return;}result=await invoke('save_mark_capture',{rectangles:[],renderedPng:areaMode?null:elements.markCanvas.toDataURL('image/png'),crop:areaMode?areaSelection:editorCrop,copyOnly});await closeEditor();if(!copyOnly){const restored=await invoke('read_session',{parentFolder:state.parentFolder});state={...state,...restored,lastCapture:result};render();}const message=copyOnly?'Screenshot copied':`Screenshot tersimpan: ${result.fileName}${result.clipboardCopied?' • Clipboard OK':' • Clipboard gagal'}`;showToast(message);await notifyCapture(result);}catch(e){editorError(e);}finally{markSaving=false;elements.markSaveBtn.disabled=false;}}
 function configureMarkEditor(){const canvas=elements.markCanvas;for(const [tool,label,key] of markTools){const b=document.createElement('button');b.type='button';b.dataset.tool=tool;b.textContent=`${label} (${key})`;b.onclick=()=>setMarkTool(tool);$('#toolButtons').append(b);}canvas.addEventListener('pointerdown',e=>{if(!markActive||markSaving||e.button!==0)return;markStart=point(e);canvas.setPointerCapture(e.pointerId);if(areaMode)areaSelection=null;});canvas.addEventListener('pointermove',e=>{if(!markStart)return;if(areaMode)areaSelection=rectangle(markStart,point(e));else markPreview=annotation(markStart,point(e));redrawMarks();});canvas.addEventListener('pointerup',e=>{if(!markStart)return;if(areaMode)areaSelection=rectangle(markStart,point(e));else{const r=annotation(markStart,point(e));if(r.tool==='number'||(r.tool==='text'&&r.text.trim())||r.width>=4||r.height>=4){markRects.push(r);markRedo=[];}}markStart=null;markPreview=null;redrawMarks();});canvas.addEventListener('pointercancel',()=>{markStart=null;markPreview=null;redrawMarks();});const undo=()=>{if(markRects.length)markRedo.push(markRects.pop());redrawMarks();};const redo=()=>{if(markRedo.length)markRects.push(markRedo.pop());redrawMarks();};$('#markUndoBtn').onclick=undo;$('#markRedoBtn').onclick=redo;$('#areaMarkBtn').onclick=()=>areaToMark().catch(editorError);$('#markCopyBtn').onclick=()=>saveMarkCapture(true);elements.markSaveBtn.onclick=()=>saveMarkCapture();elements.markCancelBtn.onclick=cancelMarkCapture;document.addEventListener('keydown',e=>{if(!markActive||markSaving)return;const k=e.key.toLowerCase(),mod=isMac?e.metaKey:e.ctrlKey;if(e.key==='Escape'){e.preventDefault();cancelMarkCapture();return;}if(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))return;if(mod&&k==='z'&&!areaMode){e.preventDefault();e.shiftKey?redo():undo();}else if(e.key==='Enter'&&!e.repeat){e.preventDefault();saveMarkCapture();}else if(!mod&&!e.altKey&&areaMode){if(k==='m'){e.preventDefault();areaToMark().catch(editorError);}if(k==='c'){e.preventDefault();saveMarkCapture(true);}}else if(!mod&&!e.altKey){const t=markTools.find(t=>t[2].toLowerCase()===k);if(t){e.preventDefault();setMarkTool(t[0]);}}},true);}
 function galleryArgs(name=gallerySelected){return {parentFolder:state.parentFolder,tcName:$('#galleryTc').value,name};}
 function closeGallery(){galleryGeneration++;galleryOpen=false;$('#galleryOverlay').classList.add('hidden');$('#galleryImage').removeAttribute('src');}
@@ -782,13 +782,13 @@ function configureGallery(){$('#galleryClose').onclick=()=>{if(!galleryBusy)clos
 
 async function captureFullscreenScreenshot() {
   if (!state.parentFolder || state.status !== 'recording') return;
+  await prepareCaptureNotification();
   await checkBeforeCapture();
 
   // [FULLSCREEN_DELAY_CAPTURE_FIX]
   // Fullscreen macOS berada di Space terpisah dan window F11 kadang tidak kembali fokus otomatis.
   // Mode ini memberi jeda agar user bisa pindah ke window fullscreen sebelum capture dilakukan.
   showToast(`Mode fullscreen aktif. Pindah ke window target, capture dalam ${FULLSCREEN_CAPTURE_DELAY_MS / 1000} detik.`);
-  await notifyUser('Capture fullscreen siap', `Pindah ke window fullscreen. Screenshot diambil dalam ${FULLSCREEN_CAPTURE_DELAY_MS / 1000} detik.`);
   await new Promise((resolve) => window.setTimeout(resolve, 650));
 
   const wasVisible = await appWindow.isVisible();
@@ -801,6 +801,7 @@ async function captureFullscreenScreenshot() {
 
 async function captureDualWindowScreenshot(hideWindow = false) {
   if (!state.parentFolder || state.status !== 'recording') return;
+  await prepareCaptureNotification();
   await checkBeforeCapture();
 
   const capture = await invoke('capture_dual_window_screenshot', {
@@ -830,11 +831,12 @@ async function captureDualWindowScreenshot(hideWindow = false) {
   } else {
     showToast(`Dual-window screenshot tersimpan: ${capture.fileName}`);
   }
-  await notifyUser('Dual-window screenshot tersimpan', `${capture.tcName} - Step ${capture.step}`);
+  await notifyCapture(capture);
 }
 
 async function captureLongScreenshot(hideWindow = false) {
   if (!state.parentFolder || state.status !== 'recording') return;
+  await prepareCaptureNotification();
   await checkBeforeCapture(true);
 
   showToast('Long screenshot berjalan. Jangan scroll, gerakkan mouse, atau mengetik sampai selesai.');
@@ -863,7 +865,7 @@ async function captureLongScreenshot(hideWindow = false) {
   } else {
     showToast(`Long screenshot tersimpan: ${capture.fileName}`);
   }
-  await notifyUser('Long screenshot tersimpan', `${capture.tcName} - Step ${capture.step}`);
+  await notifyCapture(capture);
 }
 
 async function nextTc() {
@@ -1151,6 +1153,7 @@ async function registerShortcutListeners() {
 
 async function initApp() {
   configureWorkspace();
+  configureCaptureNotification(() => busy || markActive || markSaving || galleryBusy);
   configurePermissions();
   registerButtonHandlers();
   configureMarkEditor();

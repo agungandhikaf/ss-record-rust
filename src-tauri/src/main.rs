@@ -19,6 +19,7 @@ use std::{
 };
 use tauri::{GlobalShortcutManager, Manager, CustomMenuItem, SystemTray, SystemTrayMenu, SystemTrayMenuItem, SystemTrayEvent};
 use uuid::Uuid;
+mod capture_toast;
 
 // Native, non-prompting permission preflight. Resolve the screen API dynamically
 // so older macOS versions without the symbol retain the existing capture path.
@@ -1863,6 +1864,7 @@ fn begin_mark_capture(window: tauri::Window, store: tauri::State<MarkDraftStore>
   let session = read_session_file(Path::new(&parent_folder)).ok_or("Session tidak ditemukan.")?;
   if session.status != "recording" || session.current_tc_name != current_tc_name { return Err("TC aktif sudah berubah; ulangi capture.".into()); }
   ensure_capture_permission(false)?;
+  let _capture_toast_guard = capture_toast::before_capture(&window)?;
   if hide_window { let _ = window.hide(); thread::sleep(Duration::from_millis(650)); }
   let result = (|| {
     let screen = Screen::all().map_err(|e| e.to_string())?.into_iter().next().ok_or("Layar tidak ditemukan.")?;
@@ -1953,6 +1955,7 @@ fn capture_screenshot(
   capture_delay_ms: Option<u64>,
 ) -> Result<CaptureResult, String> {
   ensure_capture_permission(false)?;
+  let _capture_toast_guard = capture_toast::before_capture(&window)?;
   let fullscreen_mode = fullscreen_mode.unwrap_or(false);
 
   if hide_window {
@@ -1986,6 +1989,7 @@ fn capture_dual_window_screenshot(
   hide_window: bool,
 ) -> Result<CaptureResult, String> {
   ensure_capture_permission(false)?;
+  let _capture_toast_guard = capture_toast::before_capture(&window)?;
   if hide_window {
     let _ = window.hide();
     thread::sleep(Duration::from_millis(650));
@@ -2010,6 +2014,7 @@ fn capture_long_screenshot(
   hide_window: bool,
 ) -> Result<CaptureResult, String> {
   ensure_capture_permission(true)?;
+  let _capture_toast_guard = capture_toast::before_capture(&window)?;
   if hide_window {
     let _ = window.hide();
     thread::sleep(Duration::from_millis(1_200));
@@ -2246,11 +2251,16 @@ fn main() {
     .on_window_event(|event| {
       if let tauri::WindowEvent::CloseRequested{api,..}=event.event(){
         api.prevent_close();
-        let _=event.window().emit("tray-close",());
+        if event.window().label() == "capture-toast" {
+          let _ = capture_toast::clear(&event.window().app_handle(), None);
+        } else {
+          let _=event.window().emit("tray-close",());
+        }
       }
     })
     .manage(ShortcutRegistry(Mutex::new(Vec::new())))
     .manage(MarkDraftStore(Mutex::new(None)))
+    .manage(capture_toast::ToastState::default())
     .setup(|app| {
       #[cfg(target_os="macos")]
       app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -2306,6 +2316,10 @@ fn main() {
       finish_flow,
       open_path,
       update_tray_status, list_evidence, load_evidence_image, copy_evidence, edit_evidence_caption, reorder_evidence, archive_evidence, replace_evidence_image,
+      capture_toast::queue_capture_toast,
+      capture_toast::get_capture_toast,
+      capture_toast::present_capture_toast,
+      capture_toast::dismiss_capture_toast,
       get_shortcut_status,
       get_capture_permissions,
       request_screen_capture_permission,

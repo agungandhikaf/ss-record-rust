@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MyTBC notification</title><link rel="stylesheet" href="/src/capture-toast.css"></head>
+<body>
+  <main class="notification" id="notification" role="status" aria-live="polite">
+    <div class="status-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path id="status-mark" d="m5 12 4 4L19 6"/></svg></div>
+    <div class="message"><strong id="toast-title">Screenshot saved</strong><span id="toast-body">Copied to clipboard</span></div>
+    <div class="actions">
+      <button id="open-folder" class="icon-button" type="button" aria-label="Open folder" title="Open folder" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19h14a2 2 0 0 0 1.9-1.4l2-7A1 1 0 0 0 21 9H8a2 2 0 0 0-1.9 1.4L4 19Zm0 0a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v1"/></svg></button>
+      <button id="preview" class="icon-button preview" type="button" aria-label="Preview screenshot" title="Preview screenshot" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></button>
+      <button id="dismiss" class="icon-button dismiss" type="button" aria-label="Dismiss notification" title="Dismiss notification"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg></button>
+    </div>
+  </main>
+  <script type="module" src="/src/capture-toast-window.js"></script>
+</body></html>
