@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MyTBC Capture</title>
+  <link rel="stylesheet" href="/src/styles.css">
+  <link rel="stylesheet" href="/src/capture-editor.css">
+</head>
+<body>
+<div id="markEditor" class="mark-overlay hidden" tabindex="-1" role="dialog" aria-modal="true" aria-label="Capture editor">
+  <div class="mark-stage"><canvas id="markCanvas" aria-label="Screenshot canvas"></canvas></div>
+  <section class="capture-toolbar-shell" id="captureToolbar" data-phase="select" data-collapsed="false" aria-label="Capture toolbar">
+    <div class="capture-head">
+      <div class="capture-mode expanded-only">
+        <strong id="editorTitle">Selected Area</strong>
+        <span id="editorHint">Drag to select</span>
+        <span id="areaDimensions" class="hidden"></span>
+      </div>
+      <button id="collapseToolbarBtn" type="button" class="icon-button only-ready" title="Minimize toolbar (F2)" aria-label="Minimize toolbar" aria-expanded="true"><span class="capture-icon" data-icon="chevron-down"></span></button>
+      <div id="compactTool" class="compact-only" aria-label="Active annotation tool"><span id="compactToolIcon" class="capture-icon"></span><span id="compactToolLabel">Rect</span></div>
+      <button id="reselectBtn" type="button" class="only-ready hidden" title="Select another area (S); clears annotations when selected" aria-label="Reselect area"><span class="capture-icon" data-icon="scan"></span><span class="expanded-only">Reselect</span></button>
+      <button id="moveToolbarBtn" class="icon-button" type="button" title="Move toolbar to the opposite edge" aria-label="Move toolbar"><span class="capture-icon" data-icon="move"></span></button>
+    </div>
+    <div id="annotationTools" class="annotation-strip only-ready expanded-only">
+      <div id="toolButtons" class="capture-tool-buttons" role="group" aria-label="Annotation tools"></div>
+      <label id="textToolField" class="capture-text-field hidden">Text <input id="markText" maxlength="180" placeholder="Type annotation" autocomplete="off"></label>
+    </div>
+    <div class="capture-controls">
+      <div class="capture-adjust only-ready">
+        <label class="capture-color" title="Annotation color"><input id="markColor" type="color" value="#ef4444" aria-label="Annotation color"></label>
+        <label class="capture-width expanded-only" title="Stroke width"><select id="markWidth" aria-label="Stroke width"><option value="2">2 px</option><option value="3" selected>3 px</option><option value="5">5 px</option><option value="8">8 px</option></select></label>
+        <i class="capture-divider" aria-hidden="true"></i>
+        <button id="markUndoBtn" class="icon-button" type="button" aria-label="Undo"><span class="capture-icon" data-icon="undo"></span></button>
+        <button id="markRedoBtn" class="icon-button" type="button" aria-label="Redo"><span class="capture-icon" data-icon="redo"></span></button>
+      </div>
+      <div class="capture-actions">
+        <button id="markCopyBtn" class="only-ready" type="button" title="Copy to clipboard (C)" aria-label="Copy only"><span class="capture-icon" data-icon="copy"></span><span id="copyLabel" class="expanded-only">Copy</span></button>
+        <button id="markCancelBtn" type="button" title="Cancel (Esc)" aria-label="Cancel"><span class="capture-icon" data-icon="x"></span><span id="cancelLabel" class="expanded-only">Esc</span></button>
+        <button id="markSaveBtn" class="only-ready" type="button" title="Save evidence (Enter)" aria-label="Save screenshot"><span class="capture-icon" data-icon="check"></span><span id="saveLabel">Save</span></button>
+      </div>
+    </div>
+    <p id="captureError" class="hidden" role="alert"></p>
+  </section>
+</div>
+<script type="module" src="/src/capture-editor.js"></script>
+</body>
+</html>

@@ -20,6 +20,8 @@ use std::{
 use tauri::{GlobalShortcutManager, Manager, CustomMenuItem, SystemTray, SystemTrayMenu, SystemTrayMenuItem, SystemTrayEvent};
 use uuid::Uuid;
 mod capture_toast;
+mod mark_focus;
+mod capture_editor;
 
 // Native, non-prompting permission preflight. Resolve the screen API dynamically
 // so older macOS versions without the symbol retain the existing capture path.
@@ -135,8 +137,18 @@ struct ShortcutStatus {
 
 struct ShortcutRegistry(Mutex<Vec<ShortcutStatus>>);
 
-struct MarkDraft { parent_folder: String, tc_name: String, image: DynamicImage }
+struct MarkDraft {
+  parent_folder: String,
+  tc_name: String,
+  image: DynamicImage,
+  token: String,
+  area_mode: bool,
+  theme: String,
+  presented: bool,
+}
 struct MarkDraftStore(Mutex<Option<MarkDraft>>);
+#[derive(Default)]
+struct MarkReturnTarget(Mutex<Option<mark_focus::Target>>);
 
 fn present_window_for_mark_editor(window: &tauri::Window) {
   let _ = window.show();
@@ -1859,24 +1871,130 @@ fn do_long_capture(
 }
 
 #[tauri::command]
-fn begin_mark_capture(window: tauri::Window, store: tauri::State<MarkDraftStore>, parent_folder: String, current_tc_name: String, hide_window: bool, area_mode: Option<bool>) -> Result<String, String> {
+fn begin_mark_capture(window: tauri::Window, store: tauri::State<MarkDraftStore>, focus: tauri::State<MarkReturnTarget>, parent_folder: String, current_tc_name: String, hide_window: bool, area_mode: Option<bool>, theme: Option<String>) -> Result<String, String> {
+  if window.label() != "main" { return Err("Capture harus dimulai dari dashboard.".into()); }
+  if store.0.lock().map_err(|_| "Editor sedang dipakai.")?.is_some() { return Err("Capture editor masih aktif.".into()); }
   if parent_folder.trim().is_empty() || current_tc_name.trim().is_empty() { return Err("Mulai flow terlebih dahulu.".into()); }
   let session = read_session_file(Path::new(&parent_folder)).ok_or("Session tidak ditemukan.")?;
   if session.status != "recording" || session.current_tc_name != current_tc_name { return Err("TC aktif sudah berubah; ulangi capture.".into()); }
+  let overlay = window.app_handle().get_window("capture-editor").ok_or("Capture editor tidak tersedia.")?;
   ensure_capture_permission(false)?;
   let _capture_toast_guard = capture_toast::before_capture(&window)?;
-  if hide_window { let _ = window.hide(); thread::sleep(Duration::from_millis(650)); }
-  let result = (|| {
-    let screen = Screen::all().map_err(|e| e.to_string())?.into_iter().next().ok_or("Layar tidak ditemukan.")?;
-    let image = prepare_captured_image(capture_display_image(&screen, &std::env::temp_dir().join(format!("mytbc-mark-{}.png", Uuid::new_v4())))?, area_mode.unwrap_or(false));
-    let mut encoded = Vec::new();
-    image.write_to(&mut Cursor::new(&mut encoded), ImageOutputFormat::Png).map_err(|e| e.to_string())?;
-    let data_url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(encoded));
-    *store.0.lock().map_err(|_| "Editor sedang dipakai.")? = Some(MarkDraft { parent_folder, tc_name: current_tc_name, image });
-    Ok(data_url)
+  let mut previous_app = mark_focus::foreground_target();
+  if hide_window {
+    window.hide().map_err(|e| e.to_string())?;
+    thread::sleep(Duration::from_millis(650));
+    if previous_app.is_none() { previous_app = mark_focus::foreground_target(); }
+  }
+  let token = Uuid::new_v4().to_string();
+  let result = (|| -> Result<(), String> {
+    let screens = Screen::all().map_err(|e| e.to_string())?;
+    let screen = screens.iter().find(|screen| screen.display_info.is_primary).or_else(|| screens.first()).ok_or("Layar tidak ditemukan.")?;
+    let area_mode = area_mode.unwrap_or(false);
+    let image = prepare_captured_image(capture_display_image(screen, &std::env::temp_dir().join(format!("mytbc-mark-{}.png", Uuid::new_v4())))?, area_mode);
+    *focus.0.lock().map_err(|_| "Editor sedang dipakai.")? = previous_app;
+    *store.0.lock().map_err(|_| "Editor sedang dipakai.")? = Some(MarkDraft {
+      parent_folder, tc_name: current_tc_name, image, token: token.clone(), area_mode,
+      theme: if theme.as_deref() == Some("dark") { "dark".into() } else { "light".into() },
+      presented: false,
+    });
+    overlay.emit("capture-editor-update", ()).map_err(|e| e.to_string())?;
+    Ok(())
   })();
-  if hide_window && result.is_err() { let _ = window.show(); let _ = window.set_focus(); }
-  result
+  if let Err(error) = result {
+    if let Ok(mut draft) = store.0.lock() { *draft = None; }
+    if let Ok(mut previous) = focus.0.lock() { *previous = None; }
+    if hide_window { let _ = window.show(); }
+    if let Some(target) = previous_app { mark_focus::restore(target); }
+    return Err(error);
+  }
+  Ok(token)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureEditorDraft {
+  token: String,
+  data_url: String,
+  area_mode: bool,
+  tc_name: String,
+  theme: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureEditorFinished {
+  token: String,
+  result: Option<CaptureResult>,
+  error: Option<String>,
+}
+
+#[tauri::command]
+fn get_capture_editor_draft(window: tauri::Window, store: tauri::State<MarkDraftStore>) -> Result<Option<CaptureEditorDraft>, String> {
+  if window.label() != "capture-editor" { return Err("Window editor tidak valid.".into()); }
+  let guard = store.0.lock().map_err(|_| "Editor tidak tersedia.")?;
+  match guard.as_ref() {
+    Some(draft) => Ok(Some(CaptureEditorDraft {
+      token: draft.token.clone(), data_url: encode_png(&draft.image)?,
+      area_mode: draft.area_mode, tc_name: draft.tc_name.clone(), theme: draft.theme.clone(),
+    })),
+    None => Ok(None),
+  }
+}
+
+#[tauri::command]
+fn present_capture_editor(window: tauri::Window, store: tauri::State<MarkDraftStore>, token: String) -> Result<bool, String> {
+  if window.label() != "capture-editor" { return Err("Window editor tidak valid.".into()); }
+  let mut guard = store.0.lock().map_err(|_| "Editor tidak tersedia.")?;
+  let draft = match guard.as_mut() {
+    Some(draft) if draft.token == token => draft,
+    _ => return Ok(false),
+  };
+  if !draft.presented {
+    capture_editor::present(&window)?;
+    draft.presented = true;
+  }
+  Ok(true)
+}
+
+fn close_capture_overlay(window: &tauri::Window, focus: &MarkReturnTarget, token: String, result: Option<CaptureResult>, error: Option<String>) {
+  let target = focus.0.lock().ok().and_then(|mut previous| previous.take());
+  if let Some(target) = target { mark_focus::restore(target); }
+  let _ = window.hide();
+  if let Some(main) = window.app_handle().get_window("main") {
+    let _ = main.emit("capture-editor-finished", CaptureEditorFinished { token, result, error });
+  }
+}
+
+#[tauri::command]
+fn finish_capture_editor(window: tauri::Window, store: tauri::State<MarkDraftStore>, focus: tauri::State<MarkReturnTarget>, token: String, action: String, rendered_png: Option<String>, crop: Option<MarkRectangle>, initialization_error: Option<String>) -> Result<bool, String> {
+  if window.label() != "capture-editor" { return Err("Window editor tidak valid.".into()); }
+  {
+    let guard = store.0.lock().map_err(|_| "Editor tidak tersedia.")?;
+    if !guard.as_ref().map_or(false, |draft| draft.token == token) { return Ok(false); }
+  }
+  let result = match action.as_str() {
+    "save" | "copy" => Some(save_mark_capture(store, Vec::new(), rendered_png, crop, Some(action == "copy"))?),
+    "cancel" => { cancel_mark_capture(store)?; None }
+    _ => return Err("Aksi editor tidak valid.".into()),
+  };
+  close_capture_overlay(&window, &focus, token, result, initialization_error);
+  Ok(true)
+}
+
+// Recovery if the hidden webview could not initialize or decode its image.
+// A presented editor is never timed out while the user is working.
+#[tauri::command]
+fn abort_unpresented_capture(window: tauri::Window, store: tauri::State<MarkDraftStore>, focus: tauri::State<MarkReturnTarget>, token: String) -> Result<(), String> {
+  if window.label() != "main" { return Err("Window tidak valid.".into()); }
+  let overlay = window.app_handle().get_window("capture-editor").ok_or("Capture editor tidak tersedia.")?;
+  {
+    let mut guard = store.0.lock().map_err(|_| "Editor tidak tersedia.")?;
+    if !guard.as_ref().map_or(false, |draft| draft.token == token && !draft.presented) { return Ok(()); }
+    *guard = None;
+  }
+  close_capture_overlay(&overlay, &focus, token, None, Some("Capture editor gagal dibuka. Silakan ulangi capture.".into()));
+  Ok(())
 }
 
 #[tauri::command]
@@ -2070,8 +2188,16 @@ fn present_mark_editor_window(window: tauri::Window) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn release_mark_editor_window(window: tauri::Window) -> Result<(), String> {
+fn release_mark_editor_window(window: tauri::Window, focus: tauri::State<MarkReturnTarget>, return_to_previous: Option<bool>) -> Result<(), String> {
   release_window_after_mark_editor(&window);
+  let target = focus.0.lock().ok().and_then(|mut previous| previous.take());
+  if return_to_previous.unwrap_or(false) {
+    // Try the recorded app/window while MyTBC still has foreground rights,
+    // then hide the editor/dashboard. If the app closed or activation is
+    // denied, hiding still lets the OS choose the next active app.
+    if let Some(target) = target { mark_focus::restore(target); }
+    window.hide().map_err(|e| e.to_string())?;
+  }
   Ok(())
 }
 
@@ -2243,6 +2369,7 @@ fn main() {
       if let SystemTrayEvent::MenuItemClick{id,..}=event {
         if id=="quit" { app.exit(0); }
         else if id=="open" || id=="tray-gallery" {
+          if app.state::<MarkDraftStore>().0.lock().map_or(true, |draft| draft.is_some()) { return; }
           if let Some(window)=app.get_window("main") { let _=window.show();let _=window.unminimize();let _=window.set_focus(); }
           if id=="tray-gallery" { let _=app.emit_all(&id,()); }
         } else { let _=app.emit_all(&id,()); }
@@ -2253,6 +2380,8 @@ fn main() {
         api.prevent_close();
         if event.window().label() == "capture-toast" {
           let _ = capture_toast::clear(&event.window().app_handle(), None);
+        } else if event.window().label() == "capture-editor" {
+          let _ = event.window().emit("capture-editor-cancel", ());
         } else {
           let _=event.window().emit("tray-close",());
         }
@@ -2260,6 +2389,7 @@ fn main() {
     })
     .manage(ShortcutRegistry(Mutex::new(Vec::new())))
     .manage(MarkDraftStore(Mutex::new(None)))
+    .manage(MarkReturnTarget::default())
     .manage(capture_toast::ToastState::default())
     .setup(|app| {
       #[cfg(target_os="macos")]
@@ -2307,6 +2437,10 @@ fn main() {
       resume_tc,
       capture_screenshot,
       begin_mark_capture,
+      get_capture_editor_draft,
+      present_capture_editor,
+      finish_capture_editor,
+      abort_unpresented_capture,
       save_mark_capture,
       cancel_mark_capture,
       present_mark_editor_window,

@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "mytbc-tauri"
-version = "1.0.20"
+version = "1.0.22"
 dependencies = [
  "arboard",
  "base64 0.22.1",

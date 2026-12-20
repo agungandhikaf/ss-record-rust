@@ -8,7 +8,7 @@
   },
   "package": {
     "productName": "MyTBC",
-    "version": "1.0.20"
+    "version": "1.0.22"
   },
   "tauri": {
     "macOSPrivateApi": true,
@@ -52,6 +52,21 @@
         "height": 74,
         "transparent": true,
         "resizable": false,
+        "fullscreen": false,
+        "focus": false,
+        "visible": false,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "acceptFirstMouse": true
+      },
+      {
+        "label": "capture-editor",
+        "url": "capture-editor.html",
+        "title": "MyTBC Capture",
+        "width": 980,
+        "height": 740,
+        "resizable": true,
         "fullscreen": false,
         "focus": false,
         "visible": false,
