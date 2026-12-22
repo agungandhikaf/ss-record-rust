@@ -6,7 +6,7 @@ import { open as openDialog } from '@tauri-apps/api/dialog';
 import { getVersion } from '@tauri-apps/api/app';
 import { open as openExternal } from '@tauri-apps/api/shell';
 import { fetch as tauriFetch, ResponseType } from '@tauri-apps/api/http';
-import { configureCaptureNotification, dismissCaptureNotification, showCaptureNotification, notifyCapture } from './capture-toast-settings.js';
+import { configureCaptureNotification, getFullscreenCaptureDelayMs, showCaptureNotification, notifyCapture } from './capture-toast-settings.js';
 
 const elements = {
   statusBadge: document.querySelector('#statusBadge'),
@@ -56,7 +56,6 @@ const GITHUB_REPO = 'agungandhikaf/ss-record-rust';
 const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
 const GITHUB_RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const UPDATE_CHECK_TIMEOUT_MS = 15000;
-const FULLSCREEN_CAPTURE_DELAY_MS = 5000;
 
 
 let state = {
@@ -72,6 +71,7 @@ let state = {
     captureMark: isMac ? '⌘ + Shift + M' : 'Ctrl + Shift + M',
     dualWindowCapture: isMac ? '⌘ + Shift + D' : 'Ctrl + Shift + D',
     longCapture: isMac ? '⌘ + Shift + A' : 'Ctrl + Shift + A',
+    fullscreenCapture: isMac ? '⌘ + Shift + 1' : 'Ctrl + Shift + 1',
     nextTc: isMac ? '⌘ + Shift + N' : 'Ctrl + Shift + N',
     pending: isMac ? '⌘ + Shift + P' : 'Ctrl + Shift + P',
     finish: isMac ? '⌘ + Shift + F' : 'Ctrl + Shift + F'
@@ -106,10 +106,11 @@ async function notifyUser(title, body) {
   await showCaptureNotification({ title, body, error: title === 'MyTBC' });
 }
 
-async function prepareCaptureNotification() {
+function prepareCaptureNotification() {
   window.clearTimeout(toastTimer);
   elements.toast.classList.add('hidden');
-  await dismissCaptureNotification();
+  // The Rust capture guard now hides the native toast and waits for the
+  // remaining compositor interval. Permission checks also stay in Rust.
 }
 
 function allButtons() {
@@ -592,13 +593,13 @@ async function startFlow() {
 
 async function captureScreenshot(options = {}) {
   if (!state.parentFolder || state.status !== 'recording') return;
-  await prepareCaptureNotification();
-  await checkBeforeCapture();
+  prepareCaptureNotification();
 
   const legacyHideWindow = typeof options === 'boolean' ? options : false;
   const hideWindow = typeof options === 'boolean' ? legacyHideWindow : Boolean(options.hideWindow);
   const fullscreenMode = typeof options === 'boolean' ? false : Boolean(options.fullscreenMode);
   const captureDelayMs = typeof options === 'boolean' ? 0 : Number(options.captureDelayMs || 0);
+  const restoreWindow = typeof options === 'boolean' ? true : options.restoreWindow !== false;
 
   const capture = await invoke('capture_screenshot', {
     parentFolder: state.parentFolder,
@@ -606,7 +607,8 @@ async function captureScreenshot(options = {}) {
     currentStep: state.currentStep,
     hideWindow,
     fullscreenMode,
-    captureDelayMs
+    captureDelayMs,
+    restoreWindow
   });
 
   state = {
@@ -619,7 +621,7 @@ async function captureScreenshot(options = {}) {
   };
 
   // Refresh session setelah capture supaya step_count di TC List ikut update.
-  const restored = await invoke('read_session', { parentFolder: state.parentFolder });
+  const restored = await invoke('read_session', {parentFolder:state.parentFolder, fast:true});
   state = { ...state, ...restored, lastCapture: capture };
 
   render();
@@ -758,13 +760,13 @@ function setImage(img){markImage=img;elements.markCanvas.width=img.naturalWidth|
 let captureOverlayActive = false;
 async function beginMarkCapture(_hideWindow=false, selectArea=false) {
   if(markActive||markSaving||!state.parentFolder||state.status!=='recording') return;
-  await prepareCaptureNotification();
-  await checkBeforeCapture();
+  prepareCaptureNotification();
   captureOverlayActive = markActive = true;
   try {
     const token = await invoke('begin_mark_capture', {
       parentFolder: state.parentFolder, currentTcName: state.currentTcName,
-      hideWindow: await appWindow.isVisible(), areaMode: selectArea,
+      // The native command already checks actual dashboard visibility.
+      hideWindow: true, areaMode: selectArea,
       theme: document.documentElement.dataset.theme
     });
     // Do not show or resize the dashboard. The second window presents itself
@@ -788,7 +790,7 @@ async function handleCaptureEditorFinished({payload}) {
     if (!result) return;
     if (result.fileName) {
       try {
-        const restored = await invoke('read_session',{parentFolder:state.parentFolder});
+        const restored = await invoke('read_session', {parentFolder:state.parentFolder, fast:true});
         state = {...state,...restored,lastCapture:result};
       } catch (error) {
         console.warn('Refresh after capture:',error);
@@ -847,29 +849,19 @@ async function selectEvidence(name){const gen=++selectionGeneration;gallerySelec
 async function galleryAction(fn){if(galleryBusy||markActive)return;galleryBusy=true;$('#galleryTc').disabled=true;try{await fn();}catch(e){editorError(e);}finally{galleryBusy=false;$('#galleryTc').disabled=false;}}
 function configureGallery(){$('#galleryClose').onclick=()=>{if(!galleryBusy)closeGallery();};$('#galleryRefresh').onclick=()=>galleryAction(refreshGallery);$('#galleryTc').onchange=()=>galleryAction(async()=>{gallerySelected=null;await refreshGallery();});$('#galleryCaptionSave').onclick=()=>galleryAction(async()=>{await invoke('edit_evidence_caption',{...galleryArgs(),caption:$('#galleryCaption').value});await refreshGallery();});$('#galleryCopy').onclick=()=>galleryAction(async()=>{await invoke('copy_evidence',galleryArgs());$('#galleryStatus').textContent='Copied to clipboard';});$('#galleryEdit').onclick=()=>galleryAction(async()=>{const args=galleryArgs();const img=await decodeImage(await invoke('load_evidence_image',{...args,thumbnail:false}));editorWasVisible=true;editorFullscreen=false;editingEvidence=args;areaMode=false;editorCrop=null;resetTools();setImage(img);markActive=true;configureEditorMode();redrawMarks();elements.markEditor.classList.remove('hidden');});$('#galleryDelete').onclick=()=>galleryAction(async()=>{if(!confirm('Archive screenshot? File tetap disimpan dalam .mytbc-trash.'))return;await invoke('archive_evidence',galleryArgs());if(state.lastCapture?.fileName===gallerySelected&&state.lastCapture?.tcName===$('#galleryTc').value)state.lastCapture=null;await refreshSession();render();await refreshGallery();});for(const [id,d] of [['galleryUp',-1],['galleryDown',1]])$('#'+id).onclick=()=>galleryAction(async()=>{const names=galleryItems.map(i=>i.name),i=names.indexOf(gallerySelected),j=i+d;if(i<0||j<0||j>=names.length)return;[names[i],names[j]]=[names[j],names[i]];await invoke('reorder_evidence',{...galleryArgs(),names});await refreshGallery();});document.addEventListener('keydown',e=>{if(galleryOpen&&!markActive&&!galleryBusy&&e.key==='Escape')closeGallery();});}
 
-async function captureFullscreenScreenshot() {
-  if (!state.parentFolder || state.status !== 'recording') return;
-  await prepareCaptureNotification();
-  await checkBeforeCapture();
-
-  // [FULLSCREEN_DELAY_CAPTURE_FIX]
-  // Fullscreen macOS berada di Space terpisah dan window F11 kadang tidak kembali fokus otomatis.
-  // Mode ini memberi jeda agar user bisa pindah ke window fullscreen sebelum capture dilakukan.
-  showToast(`Mode fullscreen aktif. Pindah ke window target, capture dalam ${FULLSCREEN_CAPTURE_DELAY_MS / 1000} detik.`);
-  await new Promise((resolve) => window.setTimeout(resolve, 650));
-
-  const wasVisible = await appWindow.isVisible();
-  try { return await captureScreenshot({
+async function captureFullscreenScreenshot(fromDashboard = false) {
+  // Global shortcut and tray captures never reopen MyTBC over the target app.
+  return captureScreenshot({
     hideWindow: true,
     fullscreenMode: true,
-    captureDelayMs: FULLSCREEN_CAPTURE_DELAY_MS
-  }); } finally { if (!wasVisible) await appWindow.hide(); }
+    captureDelayMs: getFullscreenCaptureDelayMs(),
+    restoreWindow: fromDashboard
+  });
 }
 
 async function captureDualWindowScreenshot(hideWindow = false) {
   if (!state.parentFolder || state.status !== 'recording') return;
-  await prepareCaptureNotification();
-  await checkBeforeCapture();
+  prepareCaptureNotification();
 
   const capture = await invoke('capture_dual_window_screenshot', {
     parentFolder: state.parentFolder,
@@ -887,7 +879,7 @@ async function captureDualWindowScreenshot(hideWindow = false) {
     lastCapture: capture
   };
 
-  const restored = await invoke('read_session', { parentFolder: state.parentFolder });
+  const restored = await invoke('read_session', {parentFolder:state.parentFolder, fast:true});
   state = { ...state, ...restored, lastCapture: capture };
   render();
 
@@ -903,10 +895,9 @@ async function captureDualWindowScreenshot(hideWindow = false) {
 
 async function captureLongScreenshot(hideWindow = false) {
   if (!state.parentFolder || state.status !== 'recording') return;
-  await prepareCaptureNotification();
-  await checkBeforeCapture(true);
+  prepareCaptureNotification();
 
-  showToast('Long screenshot berjalan. Jangan scroll, gerakkan mouse, atau mengetik sampai selesai.');
+  showToast('Smart Scroll berjalan. Letakkan cursor di area scroll; jangan pindah aplikasi, scroll, atau mengetik sampai selesai.');
   const capture = await invoke('capture_long_screenshot', {
     parentFolder: state.parentFolder,
     currentTcName: state.currentTcName,
@@ -923,7 +914,7 @@ async function captureLongScreenshot(hideWindow = false) {
     lastCapture: capture
   };
 
-  const restored = await invoke('read_session', { parentFolder: state.parentFolder });
+  const restored = await invoke('read_session', {parentFolder:state.parentFolder, fast:true});
   state = { ...state, ...restored, lastCapture: capture };
   render();
 
@@ -1100,20 +1091,11 @@ async function refreshPermissions() {
   }
 }
 
-async function checkBeforeCapture(needsAccessibility = false) {
-  if (!isMac) return;
-  const permissions = await refreshPermissions();
-  if (permissions?.screenRecording === false) {
-    throw new Error('Permission macOS: Screen Recording belum diizinkan. Buka Permissions di header, aktifkan izin, lalu Quit dan buka ulang MyTBC.');
-  }
-  if (needsAccessibility && permissions?.accessibility === false) {
-    throw new Error('Permission macOS: Long Screenshot membutuhkan Accessibility. Buka Permissions di header MyTBC.');
-  }
-}
-
 function configurePermissions() {
   if (!isMac) return;
   permissionMenu.classList.remove('hidden');
+  const permissionNote = permissionMenu.querySelector('.permission-note');
+  if (permissionNote) permissionNote.textContent = 'Screen Recording diperlukan untuk semua capture. Accessibility untuk Smart Scroll. Setelah mengubah izin, Quit (⌘Q) lalu buka ulang MyTBC jika diperlukan.';
   const screenButton = document.querySelector('#screenPermissionBtn');
   const accessButton = document.querySelector('#accessPermissionBtn');
   const settingsAction = async (kind) => {
@@ -1142,7 +1124,34 @@ function configurePermissions() {
   refreshPermissions();
 }
 
+function updateFullscreenCaptureHint() {
+  const delayMs = getFullscreenCaptureDelayMs();
+  const delay = delayMs ? `${delayMs / 1000}s delay` : 'Instant';
+  elements.captureFullscreenBtn.title = `Fullscreen · ${delay} · ${state.shortcuts.fullscreenCapture}`;
+}
+
+function configureFullscreenShortcut() {
+  // Replace the old static delay hint and include the global shortcut in Help.
+  const shortcut = document.createElement('kbd');
+  shortcut.textContent = state.shortcuts.fullscreenCapture;
+  const hint = elements.captureFullscreenBtn.querySelector('.tile-hint');
+  if (hint) hint.replaceWith(shortcut);
+  const list = document.querySelector('.shortcut-list');
+  if (list) {
+    const row = document.createElement('div');
+    const label = document.createElement('span');
+    const key = document.createElement('kbd');
+    label.textContent = 'Fullscreen';
+    key.textContent = state.shortcuts.fullscreenCapture;
+    row.append(label, key);
+    const nextTc = list.querySelector('#nextTcShortcut')?.parentElement;
+    list.insertBefore(row, nextTc || null);
+  }
+  updateFullscreenCaptureHint();
+}
+
 function configureWorkspace() {
+  configureFullscreenShortcut();
   const storageKey = 'mytbc-theme-v2';
   const applyTheme = (theme) => {
     const mode = theme === 'dark' ? 'dark' : 'light';
@@ -1177,7 +1186,7 @@ function registerButtonHandlers() {
   $('#hideToTrayBtn').addEventListener('click', () => appWindow.hide().catch(editorError));
   elements.captureDualWindowBtn.addEventListener('click', () => runAction(() => captureDualWindowScreenshot(true)));
   elements.captureLongBtn.addEventListener('click', () => runAction(() => captureLongScreenshot(true)));
-  elements.captureFullscreenBtn.addEventListener('click', () => runAction(() => captureFullscreenScreenshot()));
+  elements.captureFullscreenBtn.addEventListener('click', () => runAction(() => captureFullscreenScreenshot(true)));
 
   elements.nextTcBtn.addEventListener('click', () => runAction(nextTc));
   elements.markPendingBtn.addEventListener('click', () => runAction(markPending));
@@ -1201,7 +1210,8 @@ async function registerShortcutListeners() {
   await listen('shortcut-capture', () => { if (!markActive) runAction(() => captureScreenshot(false)); });
   await listen('shortcut-capture-mark', () => runAction(() => beginMarkCapture(false)));
   await listen('shortcut-capture-area', () => runAction(() => beginMarkCapture(false,true)));
-  await listen('tray-fullscreen', () => runAction(captureFullscreenScreenshot));
+  await listen('shortcut-capture-fullscreen', () => runAction(() => captureFullscreenScreenshot(false)));
+  await listen('tray-fullscreen', () => runAction(() => captureFullscreenScreenshot(false)));
   await listen('tray-gallery', () => { if (!busy && !markActive) openGallery().catch(editorError); });
   await listen('tray-close', async () => { if (busy || markSaving || galleryBusy || captureOverlayActive) return; if (markActive) await cancelMarkCapture(); if (galleryOpen) closeGallery(); await appWindow.hide(); });
   await listen('shortcut-capture-dual-window', () => runAction(() => captureDualWindowScreenshot(false)));
@@ -1221,7 +1231,7 @@ async function registerShortcutListeners() {
 
 async function initApp() {
   configureWorkspace();
-  configureCaptureNotification(() => busy || markActive || markSaving || galleryBusy);
+  configureCaptureNotification(() => busy || markActive || markSaving || galleryBusy, updateFullscreenCaptureHint);
   configurePermissions();
   registerButtonHandlers();
   configureMarkEditor();

@@ -13,6 +13,7 @@ let markImage = null, cropCanvas = null;
 let captureArea = false, selecting = false, areaSelection = null, editorCrop = null;
 let markRects = [], markRedo = [], markStart = null, markPreview = null, activePointer = null;
 let collapsed = false, manualSide = null, markTool = 'rectangle';
+let redrawFrame = null;
 
 const paths = {
   rectangle:'<rect x="4" y="4" width="16" height="16" rx="1.5"/>',
@@ -151,7 +152,22 @@ function drawSelectionBorder(context,r) {
   context.strokeRect(r.x,r.y,r.width,r.height);
   context.restore();
 }
+function cancelScheduledRedraw() {
+  if (redrawFrame !== null) cancelAnimationFrame(redrawFrame);
+  redrawFrame = null;
+}
+function scheduleRedraw() {
+  if (redrawFrame !== null) return;
+  redrawFrame = requestAnimationFrame(() => {
+    redrawFrame = null;
+    redrawMarks();
+  });
+}
 function redrawMarks() {
+  // Pointer events can arrive faster than the display refresh rate. Keep the
+  // latest coordinates, but draw at most once per animation frame. Direct
+  // redraws (pointerup/save/cancel) must flush the final state immediately.
+  cancelScheduledRedraw();
   if (!markImage) return;
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0,0,canvas.width,canvas.height);
@@ -178,9 +194,12 @@ function redrawMarks() {
 }
 function fitCanvas() {
   if (!markImage) return;
-  const scale = Math.min(window.innerWidth/canvas.width, window.innerHeight/canvas.height);
-  canvas.style.width = `${canvas.width*scale}px`;
-  canvas.style.height = `${canvas.height*scale}px`;
+  // Use viewport-relative dimensions, not a cached pixel size from the
+  // previously hidden window. The canvas fits on the first layout frame,
+  // including when a monitor's resolution changes.
+  const ratio = canvas.width / canvas.height;
+  canvas.style.width = `min(100vw, ${100 * ratio}vh)`;
+  canvas.style.height = `min(100vh, ${100 / ratio}vw)`;
 }
 
 // Choose an outside edge of the selected rectangle whenever space permits.
@@ -277,7 +296,7 @@ canvas.addEventListener('pointermove',event=>{
   if (!markStart || activePointer!==event.pointerId) return;
   if (selecting) areaSelection=rectangle(markStart,screenPoint(event));
   else markPreview=annotation(markStart,annotationPoint(event));
-  redrawMarks();
+  scheduleRedraw();
 });
 canvas.addEventListener('pointerup',event=>{
   if (!markStart || activePointer!==event.pointerId) return;
@@ -353,6 +372,7 @@ function resetLabels() {
   $('#cancelLabel').classList.add('expanded-only');
 }
 function clearEditor() {
+  cancelScheduledRedraw();
   releasePointer();
   markActive=false;markSaving=false;token=null;
   markImage=cropCanvas=null;
@@ -407,6 +427,27 @@ async function decodeImage(data) {
   await img.decode();
   return img;
 }
+// A hidden webview may never receive requestAnimationFrame. Only wait for a
+// paint when it reports visible, and bound that wait so presentation cannot
+// depend on an animation callback (especially on macOS Spaces).
+function waitForInitialPaint() {
+  if (document.hidden) return Promise.resolve();
+  return new Promise(resolve => {
+    let frame = null;
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+      if (frame !== null) cancelAnimationFrame(frame);
+      resolve();
+    };
+    const timeout = setTimeout(done, 48);
+    frame = requestAnimationFrame(() => {
+      if (!finished) frame = requestAnimationFrame(done);
+    });
+  });
+}
 async function update() {
   if (loading) {reload=true;return;}
   loading=true;
@@ -433,11 +474,13 @@ async function update() {
     redrawMarks();
     placeToolbar();
     void canvas.offsetWidth;
+    await waitForInitialPaint();
+    if(token!==draft.token || markSaving) return;
     if(!await invoke('present_capture_editor',{token:draft.token})) {
       if(token===draft.token)clearEditor();
     } else if(token===draft.token&&markActive) {
       editor.focus({preventScroll:true});
-      fitCanvas();placeToolbar();
+      placeToolbar();
     }
   } catch (error) {
     console.warn('Capture editor:',error);

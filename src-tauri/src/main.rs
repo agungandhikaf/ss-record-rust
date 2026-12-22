@@ -22,6 +22,8 @@ use uuid::Uuid;
 mod capture_toast;
 mod mark_focus;
 mod capture_editor;
+mod smart_scroll_input;
+use smart_scroll_input::ScrollMode;
 
 // Native, non-prompting permission preflight. Resolve the screen API dynamically
 // so older macOS versions without the symbol retain the existing capture path.
@@ -119,7 +121,7 @@ fn ensure_capture_permission(needs_accessibility: bool) -> Result<(), String> {
       return Err("Permission macOS: Screen Recording belum diizinkan. Buka Permissions di header MyTBC, aktifkan izin, lalu Quit dan buka ulang MyTBC.".into());
     }
     if needs_accessibility && !mac_permissions::accessibility() {
-      return Err("Permission macOS: Long Screenshot memerlukan Accessibility. Buka Permissions di header MyTBC. Automation untuk System Events mungkin juga diperlukan.".into());
+      return Err("Permission macOS: Long Screenshot memerlukan Accessibility. Buka Permissions di header MyTBC.".into());
     }
   }
   #[cfg(not(target_os = "macos"))]
@@ -141,6 +143,7 @@ struct MarkDraft {
   parent_folder: String,
   tc_name: String,
   image: DynamicImage,
+  native_preview_png: Option<Vec<u8>>,
   token: String,
   area_mode: bool,
   theme: String,
@@ -233,9 +236,14 @@ struct CropRect {
   height: u32,
 }
 
-const LONG_CAPTURE_MAX_FRAMES: usize = 40;
+const LONG_CAPTURE_MAX_FRAMES: usize = 64;
 const LONG_CAPTURE_MAX_HEIGHT: u32 = 60_000;
-const LONG_CAPTURE_SCROLL_DELAY_MS: u64 = 650;
+const LONG_CAPTURE_MAX_PIXELS: u64 = 100_000_000;
+const LONG_CAPTURE_SETTLE_FIRST_MS: u64 = 220;
+const LONG_CAPTURE_SETTLE_POLL_MS: u64 = 140;
+const LONG_CAPTURE_SETTLE_MAX_POLLS: usize = 5;
+const LONG_CAPTURE_STABLE_DIFFERENCE: f64 = 0.65;
+const LONG_CAPTURE_MAX_TOP_PROBES: usize = 16;
 const LONG_CAPTURE_BOTTOM_EDGE_IGNORE: u32 = 24;
 const DUAL_WINDOW_TOP_EDGE_IGNORE: u32 = 36;
 const DUAL_WINDOW_BOTTOM_EDGE_IGNORE: u32 = 48;
@@ -863,21 +871,69 @@ fn save_captured_image(
   save_final_image(prepare_captured_image(image, fullscreen_mode), file_path)
 }
 
-fn prepare_long_viewport(image: DynamicImage) -> DynamicImage {
-  let image = prepare_captured_image(image, false);
-  let (width, height) = image.dimensions();
-
-  // Browser dapat memiliki horizontal scrollbar/status edge yang tetap di bawah viewport.
-  // Area statis ini harus dibuang agar tidak ikut berulang di tengah hasil stitching.
-  if height > 200 + LONG_CAPTURE_BOTTOM_EDGE_IGNORE {
-    image.crop_imm(0, 0, width, height - LONG_CAPTURE_BOTTOM_EDGE_IGNORE)
-  } else {
-    image
+// Long Capture has its own browser viewport crop. A fixed 72-pixel
+// reservation used by ordinary macOS screenshots can remove real content
+// when the Dock is hidden. Read the primary display work area instead.
+#[cfg(target_os = "macos")]
+fn long_mac_bottom_inset(image_height: u32) -> Option<u32> {
+  use cocoa::base::id;
+  use cocoa::foundation::NSRect;
+  use objc::{class, msg_send, sel, sel_impl};
+  unsafe {
+    let screens: id = msg_send![class!(NSScreen), screens];
+    if screens.is_null() { return None; }
+    let count: usize = msg_send![screens, count];
+    if count == 0 { return None; }
+    let screen: id = msg_send![screens, objectAtIndex: 0usize];
+    let frame: NSRect = msg_send![screen, frame];
+    let visible: NSRect = msg_send![screen, visibleFrame];
+    if !frame.size.height.is_finite() || frame.size.height <= 0.0 ||
+       !visible.origin.y.is_finite() || !frame.origin.y.is_finite() { return None; }
+    let scale = image_height as f64 / frame.size.height;
+    let bottom = ((visible.origin.y - frame.origin.y).max(0.0) * scale).round();
+    if !bottom.is_finite() || bottom > image_height as f64 / 3.0 { return None; }
+    Some(bottom as u32)
   }
 }
 
+fn prepare_long_browser_area(image: DynamicImage) -> DynamicImage {
+  #[cfg(target_os = "macos")]
+  {
+    let (width, height) = image.dimensions();
+    let top = browser_crop_insets().0.min(height.saturating_sub(1));
+    let bottom = long_mac_bottom_inset(height).unwrap_or(0);
+    let content_height = height.saturating_sub(top).saturating_sub(bottom);
+    // Preserve all horizontal pixels; avoid suspiciously small viewport.
+    if content_height >= 80 { image.crop_imm(0, top, width, content_height) } else { image }
+  }
+  #[cfg(not(target_os = "macos"))]
+  {
+    prepare_captured_image(image, false)
+  }
+}
+
+// Exclude the thin fixed bottom edge for matching between frames, but do
+// not throw it away permanently: append it once from the verified final view.
+fn trim_long_matching_edge(image: DynamicImage) -> DynamicImage {
+  let (width, height) = image.dimensions();
+  if height > 200 + LONG_CAPTURE_BOTTOM_EDGE_IGNORE {
+    image.crop_imm(0, 0, width, height - LONG_CAPTURE_BOTTOM_EDGE_IGNORE)
+  } else { image }
+}
+
+fn prepare_long_viewport(image: DynamicImage) -> DynamicImage {
+  trim_long_matching_edge(prepare_long_browser_area(image))
+}
+
+fn capture_display_image(screen: &Screen, file_path: &Path) -> Result<DynamicImage, String> {
+  capture_display_image_with_preview(screen, file_path, false).map(|(image, _)| image)
+}
+
+// Selected Area uses the full screenshot without a browser crop. Keep the
+// original, validated native PNG for its editor preview instead of encoding
+// all Retina pixels a second time. Other capture modes keep their old path.
 #[cfg(target_os = "macos")]
-fn capture_display_image(screen: &Screen, file_path: &Path) -> Result<image::DynamicImage, String> {
+fn capture_display_image_with_preview(screen: &Screen, file_path: &Path, retain_png: bool) -> Result<(DynamicImage, Option<Vec<u8>>), String> {
   use std::process::Command;
 
   ensure_capture_permission(false)?;
@@ -892,19 +948,23 @@ fn capture_display_image(screen: &Screen, file_path: &Path) -> Result<image::Dyn
   // macOS fullscreen apps live in a separate Space and the screenshots crate can fail/return a stale desktop
   // in some setups. The native screencapture command is more reliable for fullscreen windows, so try it first
   // and fall back to the Rust crate if the command is unavailable or blocked by Screen Recording permission.
-  let native_result = Command::new("screencapture").arg("-x").arg(&temp_path).output();
+  let mut command = Command::new("screencapture");
+  command.arg("-x");
+  if retain_png { command.args(["-t", "png"]); }
+  let native_result = command.arg(&temp_path).output();
 
   if let Ok(output) = native_result {
     if output.status.success() && temp_path.exists() {
-      match image::open(&temp_path) {
-        Ok(image) => {
-          let _ = fs::remove_file(&temp_path);
-          return Ok(image);
-        }
-        Err(_) => {
-          let _ = fs::remove_file(&temp_path);
-        }
-      }
+      let captured = if retain_png {
+        fs::read(&temp_path).ok().and_then(|bytes| {
+          let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
+          Some((image, Some(bytes)))
+        })
+      } else {
+        image::open(&temp_path).ok().map(|image| (image, None))
+      };
+      let _ = fs::remove_file(&temp_path);
+      if let Some(captured) = captured { return Ok(captured); }
     } else {
       let _ = fs::remove_file(&temp_path);
     }
@@ -913,13 +973,13 @@ fn capture_display_image(screen: &Screen, file_path: &Path) -> Result<image::Dyn
   // Do not invoke the fallback if permission was revoked during native capture.
   ensure_capture_permission(false)?;
   let image = screen.capture().map_err(|e| format!("Gagal mengambil screenshot: {e}"))?;
-  Ok(image::DynamicImage::ImageRgba8(image))
+  Ok((DynamicImage::ImageRgba8(image), None))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn capture_display_image(screen: &Screen, _file_path: &Path) -> Result<image::DynamicImage, String> {
+fn capture_display_image_with_preview(screen: &Screen, _file_path: &Path, _retain_png: bool) -> Result<(DynamicImage, Option<Vec<u8>>), String> {
   let image = screen.capture().map_err(|e| format!("Gagal mengambil screenshot: {e}"))?;
-  Ok(image::DynamicImage::ImageRgba8(image))
+  Ok((DynamicImage::ImageRgba8(image), None))
 }
 
 fn calculate_browser_crop(image_width: u32, image_height: u32) -> Option<CropRect> {
@@ -977,14 +1037,6 @@ fn calculate_browser_crop(image_width: u32, image_height: u32) -> Option<CropRec
   )
 }
 
-#[derive(Clone, Copy)]
-enum ScrollKey {
-  DocumentStart,
-  DocumentEnd,
-  PageDown,
-  FallbackDown,
-}
-
 #[cfg(target_os = "windows")]
 fn release_capture_shortcut_keys() -> Result<(), String> {
   use std::mem::{size_of, zeroed};
@@ -1019,128 +1071,16 @@ fn release_capture_shortcut_keys() -> Result<(), String> {
   Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn send_scroll_key(key: ScrollKey) -> Result<(), String> {
-  use std::mem::{size_of, zeroed};
-  use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_WHEEL, VK_CONTROL, VK_HOME, VK_NEXT,
-  };
-
-  unsafe {
-    let mut inputs: [INPUT; 4] = zeroed();
-    let input_count = match key {
-      ScrollKey::DocumentStart => {
-        inputs[0].r#type = INPUT_KEYBOARD;
-        inputs[0].Anonymous.ki.wVk = VK_CONTROL;
-        inputs[1].r#type = INPUT_KEYBOARD;
-        inputs[1].Anonymous.ki.wVk = VK_HOME;
-        inputs[1].Anonymous.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
-        inputs[2].r#type = INPUT_KEYBOARD;
-        inputs[2].Anonymous.ki.wVk = VK_HOME;
-        inputs[2].Anonymous.ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
-        inputs[3].r#type = INPUT_KEYBOARD;
-        inputs[3].Anonymous.ki.wVk = VK_CONTROL;
-        inputs[3].Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
-        4
-      }
-      ScrollKey::DocumentEnd => {
-        inputs[0].r#type = INPUT_KEYBOARD;
-        inputs[0].Anonymous.ki.wVk = VK_CONTROL;
-        inputs[1].r#type = INPUT_KEYBOARD;
-        inputs[1].Anonymous.ki.wVk = windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_END;
-        inputs[1].Anonymous.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
-        inputs[2].r#type = INPUT_KEYBOARD;
-        inputs[2].Anonymous.ki.wVk = windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_END;
-        inputs[2].Anonymous.ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
-        inputs[3].r#type = INPUT_KEYBOARD;
-        inputs[3].Anonymous.ki.wVk = VK_CONTROL;
-        inputs[3].Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
-        4
-      }
-      ScrollKey::PageDown => {
-        inputs[0].r#type = INPUT_KEYBOARD;
-        inputs[0].Anonymous.ki.wVk = VK_NEXT;
-        inputs[0].Anonymous.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
-        inputs[1].r#type = INPUT_KEYBOARD;
-        inputs[1].Anonymous.ki.wVk = VK_NEXT;
-        inputs[1].Anonymous.ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
-        2
-      }
-      ScrollKey::FallbackDown => {
-        inputs[0].r#type = INPUT_MOUSE;
-        inputs[0].Anonymous.mi.mouseData = (-960_i32) as u32;
-        inputs[0].Anonymous.mi.dwFlags = MOUSEEVENTF_WHEEL;
-        1
-      }
-    };
-
-    let sent = SendInput(
-      input_count as u32,
-      inputs.as_ptr(),
-      size_of::<INPUT>() as i32,
-    );
-    if sent != input_count as u32 {
-      return Err("Gagal mengirim tombol scroll ke window aktif.".to_string());
-    }
-  }
-
-  Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn send_scroll_key(key: ScrollKey) -> Result<(), String> {
-  use std::process::Command;
-
-  let script = match key {
-    ScrollKey::DocumentStart => {
-      r#"tell application "System Events" to key code 126 using command down"#
-    }
-    ScrollKey::PageDown => r#"tell application "System Events" to key code 121"#,
-    ScrollKey::DocumentEnd => {
-      r#"tell application "System Events" to key code 125 using command down"#
-    }
-    ScrollKey::FallbackDown => {
-      r#"tell application "System Events"
-        repeat 16 times
-          key code 125
-          delay 0.01
-        end repeat
-      end tell"#
-    }
-  };
-
-  let output = Command::new("osascript")
-    .args(["-e", script])
-    .output()
-    .map_err(|e| format!("Gagal menjalankan kontrol scroll macOS: {e}"))?;
-
-  if output.status.success() {
-    Ok(())
-  } else {
-    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Err(format!(
-      "macOS menolak kontrol scroll. Periksa Accessibility dan Automation (System Events) untuk MyTBC di System Settings > Privacy & Security. {detail}"
-    ))
-  }
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn send_scroll_key(_key: ScrollKey) -> Result<(), String> {
-  Err("Long screenshot saat ini hanya didukung di Windows dan macOS.".to_string())
-}
-
 fn sampled_image_difference(first: &DynamicImage, second: &DynamicImage) -> Option<f64> {
   if first.dimensions() != second.dimensions() {
     return None;
   }
 
-  let first = first.to_rgb8();
-  let second = second.to_rgb8();
+  // Sample directly; avoid copying two full Retina frames for every poll.
   let width = first.width();
   let height = first.height();
-  let x_step = (width / 48).max(1) as usize;
-  let y_step = (height / 48).max(1) as usize;
+  let x_step = (width / 96).max(1) as usize;
+  let y_step = (height / 96).max(1) as usize;
   let mut difference = 0_u64;
   let mut samples = 0_u64;
 
@@ -1156,6 +1096,13 @@ fn sampled_image_difference(first: &DynamicImage, second: &DynamicImage) -> Opti
   }
 
   Some(difference as f64 / samples.max(1) as f64)
+}
+
+fn rgba_view(image: &DynamicImage) -> Cow<'_, RgbaImage> {
+  match image.as_rgba8() {
+    Some(rgba) => Cow::Borrowed(rgba),
+    None => Cow::Owned(image.to_rgba8()),
+  }
 }
 
 fn moving_band_ranges(previous: &RgbaImage, current: &RgbaImage) -> Vec<(u32, u32)> {
@@ -1199,42 +1146,17 @@ fn moving_band_ranges(previous: &RgbaImage, current: &RgbaImage) -> Vec<(u32, u3
   active_bands
 }
 
-fn moving_content_bounds(previous: &DynamicImage, current: &DynamicImage) -> Option<(u32, u32)> {
-  if previous.dimensions() != current.dimensions() {
-    return None;
-  }
-
-  let previous = previous.to_rgba8();
-  let current = current.to_rgba8();
-  let width = previous.width();
-  let active_bands = moving_band_ranges(&previous, &current);
-  let first = active_bands.first()?.0;
-  let last = active_bands.last()?.1;
-  let band_padding = (width / 24).max(1);
-  let x = first.saturating_sub(band_padding);
-  let right = last.saturating_add(band_padding).min(width);
-  let crop_width = right.saturating_sub(x);
-
-  if crop_width >= width * 2 / 5 {
-    Some((x, crop_width))
-  } else {
-    None
-  }
-}
-
-fn crop_horizontal(image: DynamicImage, bounds: (u32, u32)) -> DynamicImage {
-  let (x, width) = bounds;
-  image.crop_imm(x, 0, width.min(image.width().saturating_sub(x)), image.height())
-}
-
 fn moving_sample_columns(previous: &RgbaImage, current: &RgbaImage) -> Vec<u32> {
   let width = previous.width();
+  // This mask is only for overlap scoring. Never use it to crop evidence;
+  // static sidebars, blank margins, headers and other columns belong in it.
   let active_bands = moving_band_ranges(previous, current);
   let mut columns = Vec::new();
   for (x_start, x_end) in active_bands {
     let span = x_end.saturating_sub(x_start).max(1);
-    columns.push((x_start + span / 3).min(width - 1));
-    columns.push((x_start + span * 2 / 3).min(width - 1));
+    for part in 1..=3 {
+      columns.push((x_start + span * part / 4).min(width - 1));
+    }
   }
 
   // Halaman yang sangat polos bisa menghasilkan sedikit band aktif. Dalam kondisi itu,
@@ -1242,84 +1164,92 @@ fn moving_sample_columns(previous: &RgbaImage, current: &RgbaImage) -> Vec<u32> 
   if columns.len() < 8 {
     let x_start = width / 4;
     let x_end = width.saturating_sub(width / 4).max(x_start + 1);
-    let x_step = ((x_end - x_start) / 16).max(1) as usize;
+    let x_step = ((x_end - x_start) / 48).max(1) as usize;
     columns = (x_start..x_end).step_by(x_step).collect();
   }
 
   columns
 }
 
+// Static header detection is based on the moving content columns, rather
+// than the browser/sidebar pixels. A small blank region may also be ignored;
+// the match must still contain enough rows and be unambiguous.
+fn sticky_header_rows(previous: &RgbaImage, current: &RgbaImage, columns: &[u32]) -> u32 {
+  let limit = (previous.height() / 3).min(480);
+  let mut header = 0;
+  let mut changed_rows = 0;
+  for y in 0..limit {
+    let difference: u64 = columns.iter().map(|&x| {
+      let a = previous.get_pixel(x, y).0;
+      let b = current.get_pixel(x, y).0;
+      a[0].abs_diff(b[0]) as u64 + a[1].abs_diff(b[1]) as u64 + a[2].abs_diff(b[2]) as u64
+    }).sum();
+    let score = difference as f64 / (columns.len().max(1) * 3) as f64;
+    if score > 2.0 {
+      changed_rows += 1;
+      if changed_rows >= 3 { break; }
+    } else {
+      if changed_rows > 0 { break; }
+      header = y + 1;
+    }
+  }
+  header
+}
+
 fn overlap_score(
-  previous: &RgbaImage,
-  current: &RgbaImage,
-  columns: &[u32],
-  current_start: u32,
-  overlap: u32,
+  previous: &RgbaImage, current: &RgbaImage, columns: &[u32],
+  header: u32, shift: u32,
 ) -> f64 {
-  let previous_start = previous.height() - overlap;
-  let y_step = (overlap / 32).max(1) as usize;
+  let overlap = current.height() - shift;
+  let rows = overlap.saturating_sub(header);
+  let step = (rows / 48).max(1) as usize;
   let mut difference = 0_u64;
   let mut samples = 0_u64;
-
-  for relative_y in (0..overlap).step_by(y_step) {
+  for y in (header..overlap).step_by(step) {
     for &x in columns {
-      let left = previous.get_pixel(x, previous_start + relative_y).0;
-      let right = current.get_pixel(x, current_start + relative_y).0;
-      difference += left[0].abs_diff(right[0]) as u64;
-      difference += left[1].abs_diff(right[1]) as u64;
-      difference += left[2].abs_diff(right[2]) as u64;
+      let a = previous.get_pixel(x, y + shift).0;
+      let b = current.get_pixel(x, y).0;
+      difference += a[0].abs_diff(b[0]) as u64 + a[1].abs_diff(b[1]) as u64 + a[2].abs_diff(b[2]) as u64;
       samples += 3;
     }
   }
-
-  // Kandidat dengan area pembanding lebih besar sedikit diprioritaskan karena lebih sulit
-  // menghasilkan kecocokan palsu pada area halaman yang polos.
-  difference as f64 / samples.max(1) as f64 + 120.0 / samples.max(1) as f64
+  difference as f64 / samples.max(1) as f64 + 240.0 / samples.max(1) as f64
 }
 
 fn find_append_start(previous: &DynamicImage, current: &DynamicImage) -> Result<u32, String> {
   if previous.dimensions() != current.dimensions() {
-    return Err("Ukuran viewport berubah saat long screenshot berjalan.".to_string());
+    return Err("Ukuran viewport berubah saat long screenshot berjalan.".into());
   }
+  let prev = rgba_view(previous);
+  let next = rgba_view(current);
+  let height = prev.height();
+  if height < 80 || prev.width() == 0 { return Err("Viewport terlalu pendek untuk digabungkan.".into()); }
+  let columns = moving_sample_columns(&prev, &next);
+  let header = sticky_header_rows(&prev, &next, &columns);
+  let min_match = (height / 12).clamp(12, 64);
+  let max_shift = height.saturating_sub(header + min_match);
+  if max_shift < 1 { return Err("Overlap tidak cukup setelah sticky header.".into()); }
 
-  let previous = previous.to_rgba8();
-  let current = current.to_rgba8();
-  let columns = moving_sample_columns(&previous, &current);
-  let height = previous.height();
-  if height < 80 {
-    return Err("Viewport terlalu pendek untuk digabungkan.".to_string());
+  // Search every displacement, not only multiples of four. Searching a
+  // single shift with a detected header is cheaper than the former nested
+  // loops over all header/overlap combinations.
+  let mut scores = Vec::with_capacity(max_shift as usize);
+  for shift in 1..=max_shift {
+    scores.push((overlap_score(&prev, &next, &columns, header, shift), shift));
   }
-
-  let max_header = (height / 5).min(160);
-  let min_overlap = 8_u32;
-  let mut best: Option<(f64, u32)> = None;
-
-  for current_start in (0..=max_header).step_by(4) {
-    let max_overlap = height.saturating_sub(current_start + 1);
-    if max_overlap < min_overlap {
-      continue;
+  scores.sort_by(|a, b| a.0.total_cmp(&b.0));
+  let (score, shift) = scores[0];
+  if score > 6.0 {
+    return Err("Overlap tidak cukup cocok; halaman mungkin masih bergerak atau berubah.".into());
+  }
+  // Repeated/blank rows can produce deceptively similar matches. Never save
+  // a guess when more than one displacement fits nearly as well.
+  if let Some(&(alternative, _)) = scores.iter().find(|(_, candidate)| *candidate != shift) {
+    if alternative - score <= (score * 0.20 + 0.15) {
+      return Err("Overlap ambigu (konten serupa atau terlalu polos).".into());
     }
-
-    for overlap in (min_overlap..=max_overlap).step_by(4) {
-      let score = overlap_score(&previous, &current, &columns, current_start, overlap);
-      let append_start = current_start + overlap;
-      if best.map(|(best_score, _)| score < best_score).unwrap_or(true) {
-        best = Some((score, append_start));
-      }
-    }
   }
-
-  let (score, append_start) =
-    best.ok_or_else(|| "Tidak menemukan area overlap untuk long screenshot.".to_string())?;
-
-  if score > 22.0 {
-    return Err(
-      "Area halaman berubah terlalu banyak saat di-scroll sehingga screenshot tidak aman untuk digabungkan."
-        .to_string(),
-    );
-  }
-
-  Ok(append_start)
+  Ok(height - shift)
 }
 
 fn stitch_long_capture(frames: &[(DynamicImage, u32)]) -> Result<DynamicImage, String> {
@@ -1341,6 +1271,9 @@ fn stitch_long_capture(frames: &[(DynamicImage, u32)]) -> Result<DynamicImage, S
     }
   }
 
+  if u64::from(width) * u64::from(total_height) > LONG_CAPTURE_MAX_PIXELS {
+    return Err("Hasil long screenshot terlalu besar untuk disimpan dengan aman. Gunakan beberapa capture.".into());
+  }
   let mut output = RgbaImage::new(width, total_height);
   let first_rgba = first.to_rgba8();
   image::imageops::replace(&mut output, &first_rgba, 0, 0);
@@ -1409,10 +1342,13 @@ fn load_last_parent_folder(app: tauri::AppHandle) -> Result<Option<String>, Stri
 }
 
 #[tauri::command]
-fn read_session(parent_folder: String) -> Result<SessionState, String> {
+fn read_session(parent_folder: String, fast: Option<bool>) -> Result<SessionState, String> {
   let parent = Path::new(&parent_folder);
 
   if let Some(state) = read_session_file(parent) {
+    // Capture commands already persist the current step and TC item. Avoid
+    // resyncing captions and enumerating every TC folder on each capture.
+    if fast.unwrap_or(false) { return Ok(state); }
     for item in &state.tc_list { if Path::new(&item.folder).is_dir() { sync_captions(Path::new(&item.folder))?; } }
     return Ok(normalize_session(state));
   }
@@ -1565,7 +1501,6 @@ fn do_capture(
   let parent = Path::new(&parent_folder);
   let tc_folder = parent.join(&current_tc_name);
   fs::create_dir_all(&tc_folder).map_err(|e| format!("Gagal membuat folder TC: {e}"))?;
-  sync_captions(&tc_folder)?;
 
   let _ = current_step;
   let step = screenshot_sequence_base(&tc_folder) + 1;
@@ -1638,7 +1573,6 @@ fn do_dual_window_capture(
   let parent = Path::new(&parent_folder);
   let tc_folder = parent.join(&current_tc_name);
   fs::create_dir_all(&tc_folder).map_err(|e| format!("Gagal membuat folder TC: {e}"))?;
-  sync_captions(&tc_folder)?;
 
   let _ = current_step;
   let step = screenshot_sequence_base(&tc_folder) + 1;
@@ -1692,6 +1626,193 @@ fn do_dual_window_capture(
   Ok(capture)
 }
 
+fn check_long_capture_target(target: mark_focus::Target) -> Result<(), String> {
+  if mark_focus::foreground_target() != Some(target) {
+    return Err("Window aktif berubah selama long screenshot. Jalankan ulang dari halaman target, jangan pindah aplikasi.".into());
+  }
+  Ok(())
+}
+
+fn same_long_frame(a: &DynamicImage, b: &DynamicImage) -> Result<bool, String> {
+  let score = sampled_image_difference(a, b).ok_or("Ukuran viewport berubah saat long screenshot.")?;
+  if score > LONG_CAPTURE_STABLE_DIFFERENCE { return Ok(false); }
+  // A small moving container may be almost invisible in the whole-screen
+  // average. Check horizontal bands before declaring the frame unchanged.
+  let (width, height) = a.dimensions();
+  let band_width = (width / 12).max(1);
+  let y_step = (height / 80).max(1) as usize;
+  for x0 in (0..width).step_by(band_width as usize) {
+    let x1 = (x0 + band_width).min(width);
+    let x_step = ((x1 - x0) / 16).max(1) as usize;
+    let mut delta = 0_u64;
+    let mut count = 0_u64;
+    for y in (0..height).step_by(y_step) {
+      for x in (x0..x1).step_by(x_step) {
+        let p = a.get_pixel(x, y).0;
+        let q = b.get_pixel(x, y).0;
+        delta += p[0].abs_diff(q[0]) as u64 + p[1].abs_diff(q[1]) as u64 + p[2].abs_diff(q[2]) as u64;
+        count += 3;
+      }
+    }
+    if delta as f64 / count.max(1) as f64 > 2.0 { return Ok(false); }
+  }
+  Ok(true)
+}
+
+// Wait for actual stable frames, not a fixed 650ms after every input.
+// A bounded poll loop also prevents a continuously changing page from hanging.
+fn settled_long_frame(screen: &Screen, file_path: &Path, target: mark_focus::Target) -> Result<DynamicImage, String> {
+  thread::sleep(Duration::from_millis(LONG_CAPTURE_SETTLE_FIRST_MS));
+  check_long_capture_target(target)?;
+  let mut last = prepare_long_viewport(capture_display_image(screen, file_path)?);
+  for _ in 0..LONG_CAPTURE_SETTLE_MAX_POLLS {
+    thread::sleep(Duration::from_millis(LONG_CAPTURE_SETTLE_POLL_MS));
+    check_long_capture_target(target)?;
+    let current = prepare_long_viewport(capture_display_image(screen, file_path)?);
+    if same_long_frame(&last, &current)? { return Ok(DynamicImage::ImageRgba8(current.into_rgba8())); }
+    last = current;
+  }
+  Err("Halaman masih berubah setelah scroll. Tunggu loading/animasi selesai, lalu ulangi long screenshot.".into())
+}
+
+fn long_scroll_frame(screen: &Screen, file_path: &Path, target: mark_focus::Target,
+  mode: ScrollMode, amount: i32,
+) -> Result<DynamicImage, String> {
+  check_long_capture_target(target)?;
+  smart_scroll_input::step(mode, amount)?;
+  settled_long_frame(screen, file_path, target)
+}
+
+// Keyboard Home assists normal pages. Wheel-up probes then find the top of
+// the scroll container under the pointer without assuming the key worked.
+fn long_capture_top(screen: &Screen, file_path: &Path, target: mark_focus::Target, mode: ScrollMode) -> Result<DynamicImage, String> {
+  check_long_capture_target(target)?;
+  smart_scroll_input::document_start()?;
+  let mut first = settled_long_frame(screen, file_path, target)?;
+  let amount = smart_scroll_input::clamp_amount(mode, smart_scroll_input::initial_amount(mode, first.height()) * 2);
+  for _ in 0..LONG_CAPTURE_MAX_TOP_PROBES {
+    let current = long_scroll_frame(screen, file_path, target, mode, -amount)?;
+    if same_long_frame(&first, &current)? { return Ok(current); }
+    first = current;
+  }
+  Err("Belum bisa memastikan bagian atas halaman. Scroll ke paling atas area target, lalu jalankan lagi.".into())
+}
+
+// The final bottom edge is sourced from the real last screenshot, not
+// extrapolated or discarded. Validate the same viewport before appending it.
+fn verified_long_tail(full: DynamicImage, last: &DynamicImage) -> Result<Option<DynamicImage>, String> {
+  let expected_trim = if full.height() > 200 + LONG_CAPTURE_BOTTOM_EDGE_IGNORE {
+    LONG_CAPTURE_BOTTOM_EDGE_IGNORE
+  } else { 0 };
+  if full.width() != last.width() || full.height().saturating_sub(expected_trim) != last.height() {
+    return Err("Ukuran viewport berubah saat menyimpan bagian akhir long screenshot.".into());
+  }
+  let matching = full.crop_imm(0, 0, full.width(), last.height());
+  if !same_long_frame(last, &matching)? {
+    return Err("Konten akhir berubah sebelum disimpan. Silakan ulangi long screenshot.".into());
+  }
+  if expected_trim == 0 { return Ok(None); }
+  Ok(Some(full.crop_imm(0, last.height(), full.width(), expected_trim)))
+}
+
+// Two no-movement downward probes are not enough to distinguish bottom from
+// lost scroll focus. Move up, verify overlap, then return to the last frame.
+fn verify_long_capture_bottom(screen: &Screen, file_path: &Path, target: mark_focus::Target,
+  mode: ScrollMode, amount: i32, last: &DynamicImage,
+) -> Result<Option<DynamicImage>, String> {
+  let probe = (amount / 2).max(1);
+  let up = long_scroll_frame(screen, file_path, target, mode, -probe)?;
+  if same_long_frame(last, &up)? || find_append_start(&up, last).is_err() {
+    return Err("Scroll berhenti tetapi posisi akhir belum bisa diverifikasi. Pastikan cursor tetap di area yang dapat di-scroll.".into());
+  }
+  let returned = long_scroll_frame(screen, file_path, target, mode, probe)?;
+  if !same_long_frame(last, &returned)? {
+    return Err("Halaman berubah ketika memverifikasi bagian bawah; evidence tidak disimpan.".into());
+  }
+  check_long_capture_target(target)?;
+  let full = prepare_long_browser_area(capture_display_image(screen, file_path)?);
+  verified_long_tail(full, last)
+}
+
+fn capture_smart_long_frames(screen: &Screen, file_path: &Path, target: mark_focus::Target) -> Result<Vec<(DynamicImage,u32)>, String> {
+  let mut mode = ScrollMode::Wheel;
+  let mut previous = long_capture_top(screen, file_path, target, mode)?;
+  let mut frames = vec![(previous.clone(), 0)];
+  let mut total_height = previous.height();
+  let mut amount = smart_scroll_input::initial_amount(mode, previous.height());
+
+  while frames.len() < LONG_CAPTURE_MAX_FRAMES {
+    let mut retries = 0;
+    loop {
+      let mut current = long_scroll_frame(screen, file_path, target, mode, amount)?;
+      if same_long_frame(&previous, &current)? {
+        // Lazy-loading and a focus delay can make the first wheel event appear
+        // idle. Try again with more settle time before declaring no movement.
+        thread::sleep(Duration::from_millis(300));
+        current = settled_long_frame(screen, file_path, target)?;
+        if same_long_frame(&previous, &current)? {
+          current = long_scroll_frame(screen, file_path, target, mode, amount)?;
+        }
+        if same_long_frame(&previous, &current)? {
+          if frames.len() == 1 && mode == ScrollMode::Wheel {
+            // Some apps only respond to the focused control's arrow keys.
+            // Restart from top before collecting any evidence.
+            mode = ScrollMode::Keyboard;
+            previous = long_capture_top(screen, file_path, target, mode)?;
+            frames[0] = (previous.clone(), 0);
+            total_height = previous.height();
+            amount = smart_scroll_input::initial_amount(mode, previous.height());
+            retries = 0;
+            continue;
+          }
+          if frames.len() == 1 {
+            return Err("Scroll tidak menggerakkan halaman. Letakkan cursor di atas area scroll, klik area kosong bila perlu, dan jalankan shortcut dari halaman tersebut.".into());
+          }
+          if let Some(tail) = verify_long_capture_bottom(screen, file_path, target, mode, amount, &previous)? {
+            frames.push((tail, 0));
+          }
+          return Ok(frames);
+        }
+      }
+
+      // Keep the complete browser viewport for all stored strips. The
+      // overlap matcher itself selects informative/moving columns.
+      match find_append_start(&previous, &current) {
+        Ok(append_start) => {
+          let shift = current.height() - append_start;
+          let next_height = total_height.saturating_add(shift);
+          if next_height > LONG_CAPTURE_MAX_HEIGHT ||
+            u64::from(current.width()) * u64::from(next_height) > LONG_CAPTURE_MAX_PIXELS {
+            return Err("Halaman terlalu panjang untuk ukuran gambar yang aman. Gunakan beberapa capture.".into());
+          }
+          // Keep only the newly exposed strip, not all full-resolution
+          // viewports. The previous full frame alone is needed for matching.
+          let strip = current.crop_imm(0, append_start, current.width(), shift);
+          frames.push((strip, 0));
+          total_height = next_height;
+          amount = smart_scroll_input::adjusted_amount(mode, amount, shift, current.height());
+          previous = current;
+          break;
+        }
+        Err(error) => {
+          // A smaller retry is safe only if we can return to the exact last
+          // accepted viewport. Never guess a seam across skipped content.
+          if retries >= 2 || amount <= 1 {
+            return Err(format!("Smart Scroll gagal menyambung frame dengan aman: {error}"));
+          }
+          let restored = long_scroll_frame(screen, file_path, target, mode, -amount)?;
+          if !same_long_frame(&previous, &restored)? {
+            return Err(format!("Smart Scroll tidak dapat kembali ke frame sebelumnya untuk retry: {error}"));
+          }
+          amount = (amount / 2).max(1);
+          retries += 1;
+        }
+      }
+    }
+  }
+  Err(format!("Batas {LONG_CAPTURE_MAX_FRAMES} frame tercapai sebelum bagian bawah. Tidak ada evidence parsial yang disimpan."))
+}
+
 fn do_long_capture(
   parent_folder: String,
   current_tc_name: String,
@@ -1708,7 +1829,6 @@ fn do_long_capture(
   let parent = Path::new(&parent_folder);
   let tc_folder = parent.join(&current_tc_name);
   fs::create_dir_all(&tc_folder).map_err(|e| format!("Gagal membuat folder TC: {e}"))?;
-  sync_captions(&tc_folder)?;
 
   let _ = current_step;
   let step = screenshot_sequence_base(&tc_folder) + 1;
@@ -1718,117 +1838,13 @@ fn do_long_capture(
   let file_path = tc_folder.join(&file_name);
 
   let screens = Screen::all().map_err(|e| format!("Gagal membaca layar: {e}"))?;
-  let screen = screens.first().ok_or_else(|| "Tidak ada layar yang bisa dibaca.".to_string())?;
+  let screen = screens.iter().find(|screen| screen.display_info.is_primary).or_else(|| screens.first()).ok_or_else(|| "Tidak ada layar yang bisa dibaca.".to_string())?;
 
-  // Beri waktu agar tombol shortcut fisik sudah dilepas sebelum mengirim Ctrl/Cmd+Home.
-  thread::sleep(Duration::from_millis(650));
+  // Pin the active app for every input and screenshot. If it changes,
+  // stop instead of joining frames from different apps.
   release_capture_shortcut_keys()?;
-  send_scroll_key(ScrollKey::DocumentStart)?;
-  thread::sleep(Duration::from_millis(LONG_CAPTURE_SCROLL_DELAY_MS));
-
-  let first_image = prepare_long_viewport(capture_display_image(screen, &file_path)?);
-  let mut frames = vec![(first_image, 0_u32)];
-  let mut content_bounds: Option<(u32, u32)> = None;
-  let mut reached_end = false;
-
-  for _ in 1..LONG_CAPTURE_MAX_FRAMES {
-    send_scroll_key(ScrollKey::PageDown)?;
-    thread::sleep(Duration::from_millis(LONG_CAPTURE_SCROLL_DELAY_MS));
-
-    let mut current = prepare_long_viewport(capture_display_image(screen, &file_path)?);
-    if let Some(bounds) = content_bounds {
-      current = crop_horizontal(current, bounds);
-    }
-    let mut difference = sampled_image_difference(
-      &frames.last().expect("frame pertama selalu tersedia").0,
-      &current,
-    )
-    .ok_or_else(|| "Ukuran viewport berubah saat long screenshot berjalan.".to_string())?;
-
-    // Page Down bisa tidak bereaksi ketika fokus browser berada pada input/komponen tertentu.
-    // Coba scroll wheel/down-arrow sebagai fallback sebelum menyimpulkan halaman sudah selesai.
-    if difference <= 1.2 && frames.len() == 1 {
-      release_capture_shortcut_keys()?;
-      send_scroll_key(ScrollKey::FallbackDown)?;
-      thread::sleep(Duration::from_millis(LONG_CAPTURE_SCROLL_DELAY_MS));
-      current = prepare_long_viewport(capture_display_image(screen, &file_path)?);
-      if let Some(bounds) = content_bounds {
-        current = crop_horizontal(current, bounds);
-      }
-      difference = sampled_image_difference(
-        &frames.last().expect("frame pertama selalu tersedia").0,
-        &current,
-      )
-      .ok_or_else(|| "Ukuran viewport berubah saat long screenshot berjalan.".to_string())?;
-
-      if difference <= 1.2 {
-        return Err(
-          "Scroll otomatis tidak menggerakkan halaman. Pastikan pointer/fokus berada di area halaman browser, lalu jalankan shortcut Long Capture dari browser."
-            .to_string(),
-        );
-      }
-    }
-
-    if difference > 1.2 && content_bounds.is_none() {
-      let previous = &frames.last().expect("frame pertama selalu tersedia").0;
-      let detected_bounds =
-        moving_content_bounds(previous, &current).unwrap_or((0, current.width()));
-      content_bounds = Some(detected_bounds);
-
-      if detected_bounds.0 > 0 || detected_bounds.1 < current.width() {
-        let cropped_previous = crop_horizontal(previous.clone(), detected_bounds);
-        frames.last_mut().expect("frame pertama selalu tersedia").0 = cropped_previous;
-        current = crop_horizontal(current, detected_bounds);
-        difference = sampled_image_difference(
-          &frames.last().expect("frame pertama selalu tersedia").0,
-          &current,
-        )
-        .ok_or_else(|| "Ukuran region konten berubah saat long screenshot berjalan.".to_string())?;
-      }
-    }
-
-    if difference <= 1.2 {
-      // Pastikan frame tidak berhenti berubah karena fokus scroll hilang. Ctrl/Cmd+End harus
-      // tetap menghasilkan frame yang sama jika posisi memang sudah mentok di bawah.
-      send_scroll_key(ScrollKey::DocumentEnd)?;
-      thread::sleep(Duration::from_millis(LONG_CAPTURE_SCROLL_DELAY_MS));
-      let mut end_check = prepare_long_viewport(capture_display_image(screen, &file_path)?);
-      if let Some(bounds) = content_bounds {
-        end_check = crop_horizontal(end_check, bounds);
-      }
-      let end_difference = sampled_image_difference(
-        &frames.last().expect("frame pertama selalu tersedia").0,
-        &end_check,
-      )
-      .ok_or_else(|| "Ukuran viewport berubah saat memverifikasi akhir halaman.".to_string())?;
-      if end_difference > 1.2 {
-        return Err(
-          "Scroll otomatis berhenti sebelum mencapai bagian bawah. Hasil tidak disimpan agar evidence tidak terpotong."
-            .to_string(),
-        );
-      }
-      reached_end = true;
-      break;
-    }
-
-    let previous = &frames.last().expect("frame pertama selalu tersedia").0;
-    let append_start = find_append_start(previous, &current)?;
-    if append_start >= current.height().saturating_sub(4) {
-      return Err(
-        "Overlap frame terlalu ambigu. Hasil tidak disimpan agar long screenshot tidak terpotong."
-          .to_string(),
-      );
-    }
-
-    frames.push((current, append_start));
-  }
-
-  if !reached_end {
-    return Err(format!(
-      "Long screenshot dihentikan setelah {LONG_CAPTURE_MAX_FRAMES} frame agar aplikasi tidak kehabisan memori. Halaman belum mencapai bagian bawah."
-    ));
-  }
-
+  let target = mark_focus::foreground_target().ok_or("Buka halaman target terlebih dahulu, lalu gunakan shortcut Long Screenshot.")?;
+  let frames = capture_smart_long_frames(screen, &file_path, target)?;
   let final_image = stitch_long_capture(&frames)?;
   let (clipboard_copied, clipboard_error) = save_final_image(final_image, &file_path)?;
 
@@ -1879,22 +1895,29 @@ fn begin_mark_capture(window: tauri::Window, store: tauri::State<MarkDraftStore>
   if session.status != "recording" || session.current_tc_name != current_tc_name { return Err("TC aktif sudah berubah; ulangi capture.".into()); }
   let overlay = window.app_handle().get_window("capture-editor").ok_or("Capture editor tidak tersedia.")?;
   ensure_capture_permission(false)?;
-  let _capture_toast_guard = capture_toast::before_capture(&window)?;
+  // Prepare the hidden fullscreen geometry before the capture, not on show.
+  // This also re-checks display size/position after a monitor change.
+  capture_editor::prepare(&overlay)?;
+  let capture_toast_guard = capture_toast::before_capture(&window)?;
   let mut previous_app = mark_focus::foreground_target();
-  if hide_window {
-    window.hide().map_err(|e| e.to_string())?;
-    thread::sleep(Duration::from_millis(650));
-    if previous_app.is_none() { previous_app = mark_focus::foreground_target(); }
-  }
+  let hidden = if hide_window {
+    capture_toast::hide_dashboard_for_capture(&window)?
+  } else { false };
+  if hidden { thread::sleep(Duration::from_millis(180)); }
+  if hide_window && previous_app.is_none() { previous_app = mark_focus::foreground_target(); }
+  capture_toast_guard.wait_until_hidden();
   let token = Uuid::new_v4().to_string();
   let result = (|| -> Result<(), String> {
     let screens = Screen::all().map_err(|e| e.to_string())?;
     let screen = screens.iter().find(|screen| screen.display_info.is_primary).or_else(|| screens.first()).ok_or("Layar tidak ditemukan.")?;
     let area_mode = area_mode.unwrap_or(false);
-    let image = prepare_captured_image(capture_display_image(screen, &std::env::temp_dir().join(format!("mytbc-mark-{}.png", Uuid::new_v4())))?, area_mode);
+    let (image, native_preview_png) = capture_display_image_with_preview(
+      screen, &std::env::temp_dir().join(format!("mytbc-mark-{}.png", Uuid::new_v4())), area_mode,
+    )?;
+    let image = prepare_captured_image(image, area_mode);
     *focus.0.lock().map_err(|_| "Editor sedang dipakai.")? = previous_app;
     *store.0.lock().map_err(|_| "Editor sedang dipakai.")? = Some(MarkDraft {
-      parent_folder, tc_name: current_tc_name, image, token: token.clone(), area_mode,
+      parent_folder, tc_name: current_tc_name, image, native_preview_png, token: token.clone(), area_mode,
       theme: if theme.as_deref() == Some("dark") { "dark".into() } else { "light".into() },
       presented: false,
     });
@@ -1904,7 +1927,7 @@ fn begin_mark_capture(window: tauri::Window, store: tauri::State<MarkDraftStore>
   if let Err(error) = result {
     if let Ok(mut draft) = store.0.lock() { *draft = None; }
     if let Ok(mut previous) = focus.0.lock() { *previous = None; }
-    if hide_window { let _ = window.show(); }
+    if hidden { let _ = window.show(); }
     if let Some(target) = previous_app { mark_focus::restore(target); }
     return Err(error);
   }
@@ -1935,7 +1958,11 @@ fn get_capture_editor_draft(window: tauri::Window, store: tauri::State<MarkDraft
   let guard = store.0.lock().map_err(|_| "Editor tidak tersedia.")?;
   match guard.as_ref() {
     Some(draft) => Ok(Some(CaptureEditorDraft {
-      token: draft.token.clone(), data_url: encode_png(&draft.image)?,
+      token: draft.token.clone(), data_url: match draft.native_preview_png.as_ref() {
+        Some(png) => format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)),
+        None if draft.area_mode => encode_area_preview(&draft.image)?,
+        None => encode_png(&draft.image)?,
+      },
       area_mode: draft.area_mode, tc_name: draft.tc_name.clone(), theme: draft.theme.clone(),
     })),
     None => Ok(None),
@@ -2071,26 +2098,26 @@ fn capture_screenshot(
   hide_window: bool,
   fullscreen_mode: Option<bool>,
   capture_delay_ms: Option<u64>,
+  restore_window: Option<bool>,
 ) -> Result<CaptureResult, String> {
   ensure_capture_permission(false)?;
-  let _capture_toast_guard = capture_toast::before_capture(&window)?;
+  let capture_toast_guard = capture_toast::before_capture(&window)?;
   let fullscreen_mode = fullscreen_mode.unwrap_or(false);
 
-  if hide_window {
-    let _ = window.hide();
-
-    // [FULLSCREEN_DELAY_CAPTURE_FIX]
-    // Capture tombol biasa hanya butuh delay pendek. Capture fullscreen butuh delay lebih panjang
-    // supaya user sempat pindah ke window fullscreen/F11, terutama di macOS Space terpisah.
-    let requested_delay = capture_delay_ms.unwrap_or(0).min(10_000);
-    let default_delay = if fullscreen_mode { 5_000 } else { 650 };
-    let delay_ms = requested_delay.max(default_delay);
-    thread::sleep(Duration::from_millis(delay_ms));
-  }
+  // Honor only the selected capture delay, including captures from the tray
+  // or a global shortcut while the dashboard is already hidden.
+  let hidden = if hide_window {
+    capture_toast::hide_dashboard_for_capture(&window)?
+  } else { false };
+  let requested_delay = capture_delay_ms.unwrap_or(0).min(10_000);
+  // Keep the short compositor settle guard only when we hid the dashboard.
+  let delay_ms = requested_delay.max(if hidden { 180 } else { 0 });
+  if delay_ms > 0 { thread::sleep(Duration::from_millis(delay_ms)); }
+  capture_toast_guard.wait_until_hidden();
 
   let result = do_capture(parent_folder, current_tc_name, current_step, fullscreen_mode);
 
-  if hide_window {
+  if hidden && restore_window.unwrap_or(true) {
     let _ = window.show();
     let _ = window.set_focus();
   }
@@ -2107,11 +2134,11 @@ fn capture_dual_window_screenshot(
   hide_window: bool,
 ) -> Result<CaptureResult, String> {
   ensure_capture_permission(false)?;
-  let _capture_toast_guard = capture_toast::before_capture(&window)?;
-  if hide_window {
-    let _ = window.hide();
-    thread::sleep(Duration::from_millis(650));
+  let capture_toast_guard = capture_toast::before_capture(&window)?;
+  if hide_window && capture_toast::hide_dashboard_for_capture(&window)? {
+    thread::sleep(Duration::from_millis(180));
   }
+  capture_toast_guard.wait_until_hidden();
 
   let result = do_dual_window_capture(parent_folder, current_tc_name, current_step);
 
@@ -2132,15 +2159,18 @@ fn capture_long_screenshot(
   hide_window: bool,
 ) -> Result<CaptureResult, String> {
   ensure_capture_permission(true)?;
-  let _capture_toast_guard = capture_toast::before_capture(&window)?;
-  if hide_window {
-    let _ = window.hide();
-    thread::sleep(Duration::from_millis(1_200));
+  let capture_toast_guard = capture_toast::before_capture(&window)?;
+  let hidden = capture_toast::hide_dashboard_for_capture(&window)?;
+  if hidden {
+    // The button gives the user time to place the pointer on the target.
+    // A shortcut from the target only waits for compositor settling.
+    thread::sleep(Duration::from_millis(if hide_window { 1_200 } else { 180 }));
   }
+  capture_toast_guard.wait_until_hidden();
 
   let result = do_long_capture(parent_folder, current_tc_name, current_step);
 
-  if hide_window {
+  if hide_window && hidden {
     let _ = window.show();
     let _ = window.set_focus();
   }
@@ -2215,6 +2245,18 @@ fn evidence_file(folder: &Path, name: &str) -> Result<PathBuf, String> {
   let file = folder.join(name);
   if !file.is_file() || fs::symlink_metadata(&file).map_err(|e| e.to_string())?.file_type().is_symlink() { return Err("Evidence tidak tersedia.".into()); }
   Ok(file)
+}
+// On Windows (or native capture fallback), use a single fast lossless PNG
+// filter for the area preview. The saved evidence still uses the original
+// full-resolution draft, and all other PNG paths are unchanged.
+fn encode_area_preview(image: &DynamicImage) -> Result<String, String> {
+  use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+  use image::ImageEncoder;
+  let mut data = Vec::new();
+  PngEncoder::new_with_quality(&mut data, CompressionType::Fast, FilterType::Sub)
+    .write_image(image.as_bytes(), image.width(), image.height(), image.color())
+    .map_err(|e| e.to_string())?;
+  Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(data)))
 }
 fn encode_png(image: &DynamicImage) -> Result<String, String> {
   let mut data = Vec::new();
@@ -2394,11 +2436,19 @@ fn main() {
     .setup(|app| {
       #[cfg(target_os="macos")]
       app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+      // Pre-size the hidden webview at startup, so even the first screenshot
+      // uses the final viewport. Retry on capture if a monitor is unavailable.
+      if let Some(overlay) = app.get_window("capture-editor") {
+        if let Err(error) = capture_editor::prepare(&overlay) {
+          eprintln!("Prepare capture editor: {error}");
+        }
+      }
       let shortcuts = [
         ("CommandOrControl+Shift+S", "shortcut-capture"),
         ("CommandOrControl+Shift+M", "shortcut-capture-mark"),
         ("CommandOrControl+Shift+E", "shortcut-capture-area"),
         ("CommandOrControl+Shift+A", "shortcut-capture-long"),
+        ("CommandOrControl+Shift+1", "shortcut-capture-fullscreen"),
         ("CommandOrControl+Shift+D", "shortcut-capture-dual-window"),
         ("CommandOrControl+Shift+N", "shortcut-next-tc"),
         ("CommandOrControl+Shift+P", "shortcut-mark-pending"),
@@ -2506,6 +2556,26 @@ mod tests {
   }
 
   #[test]
+  fn smart_scroll_matches_odd_pixel_displacements() {
+    let page = page_image(120, 520);
+    let first = DynamicImage::ImageRgba8(image::imageops::crop_imm(&page, 0, 0, 120, 200).to_image());
+    for shift in [157_u32, 158, 159, 160, 161, 163, 164] {
+      let second = DynamicImage::ImageRgba8(image::imageops::crop_imm(&page, 0, shift, 120, 200).to_image());
+      assert_eq!(find_append_start(&first, &second).expect("smart overlap"), 200 - shift);
+    }
+  }
+
+  #[test]
+  fn smart_scroll_rejects_ambiguous_repeating_rows() {
+    let tile = page_image(120, 20);
+    let first = DynamicImage::ImageRgba8(RgbaImage::from_fn(120, 200, |x, y| *tile.get_pixel(x, y % 20)));
+    let second = DynamicImage::ImageRgba8(RgbaImage::from_fn(120, 200, |x, y| *tile.get_pixel(x, (y + 9) % 20)));
+    assert!(find_append_start(&first, &second).is_err());
+    let blank = DynamicImage::ImageRgba8(RgbaImage::from_pixel(120, 200, Rgba([255,255,255,255])));
+    assert!(find_append_start(&blank, &blank).is_err());
+  }
+
+  #[test]
   fn ignores_repeated_sticky_header_when_matching() {
     let width = 120;
     let viewport_height = 200;
@@ -2547,15 +2617,6 @@ mod tests {
       image::imageops::crop_imm(&first, 0, 0, sidebar_width, viewport_height).to_image();
     image::imageops::replace(&mut second, &static_sidebar, 0, 0);
 
-    let bounds = moving_content_bounds(
-      &DynamicImage::ImageRgba8(first.clone()),
-      &DynamicImage::ImageRgba8(second.clone()),
-    )
-    .expect("region konten bergerak");
-    assert!(bounds.0 > 0);
-    assert!(bounds.1 < width);
-    assert!(bounds.0 <= sidebar_width);
-
     let append_start = find_append_start(
       &DynamicImage::ImageRgba8(first),
       &DynamicImage::ImageRgba8(second),
@@ -2565,47 +2626,47 @@ mod tests {
   }
 
   #[test]
-  fn stitched_output_crops_static_sidebar() {
+  fn stitched_output_keeps_both_static_sidebars_and_full_width() {
     let width = 240;
-    let viewport_height = 200;
-    let sidebar_width = 72;
+    let height = 200;
+    let sidebar_width = 60;
     let page = page_image(width, 360);
-    let first =
-      image::imageops::crop_imm(&page, 0, 0, width, viewport_height).to_image();
-    let mut second =
-      image::imageops::crop_imm(&page, 0, 160, width, viewport_height).to_image();
-    let static_sidebar =
-      image::imageops::crop_imm(&first, 0, 0, sidebar_width, viewport_height).to_image();
-    image::imageops::replace(&mut second, &static_sidebar, 0, 0);
+    let first = image::imageops::crop_imm(&page, 0, 0, width, height).to_image();
+    let mut second = image::imageops::crop_imm(&page, 0, 160, width, height).to_image();
+    // Simulate a dashboard whose left and right areas stay fixed.
+    for x in [0, width - sidebar_width] {
+      let sidebar = image::imageops::crop_imm(&first, x, 0, sidebar_width, height).to_image();
+      image::imageops::replace(&mut second, &sidebar, x as i64, 0);
+    }
     let first = DynamicImage::ImageRgba8(first);
     let second = DynamicImage::ImageRgba8(second);
-    let bounds = moving_content_bounds(&first, &second).expect("region konten bergerak");
-    let cropped_first = crop_horizontal(first, bounds);
-    let cropped_second = crop_horizontal(second, bounds);
-
-    let stitched = stitch_long_capture(&[
-      (cropped_first, 0),
-      (cropped_second, 40),
-    ])
-    .expect("stitch dengan sidebar statis");
-
-    assert!(stitched.width() < width);
-    assert!(stitched.width() > width - sidebar_width - 24);
-    assert_eq!(stitched.height(), 360);
+    let append_start = find_append_start(&first, &second).expect("overlap sidebar");
+    assert_eq!(append_start, 40);
+    let strip = second.crop_imm(0, append_start, width, height - append_start);
+    let stitched = stitch_long_capture(&[(first.clone(), 0), (strip.clone(), 0)]).expect("stitch full width");
+    assert_eq!(stitched.dimensions(), (width, 360));
+    assert_eq!(stitched.crop_imm(0, 0, width, height).to_rgba8(), first.to_rgba8());
+    assert_eq!(stitched.crop_imm(0, height, width, height - append_start).to_rgba8(), strip.to_rgba8());
   }
 
   #[test]
-  fn long_viewport_removes_fixed_bottom_edge() {
-    let image = DynamicImage::ImageRgba8(page_image(120, 600));
-    let browser_area = prepare_captured_image(image.clone(), false);
-    let prepared = prepare_long_viewport(image);
-    assert_eq!(
-      prepared.dimensions(),
-      (
-        browser_area.width(),
-        browser_area.height() - LONG_CAPTURE_BOTTOM_EDGE_IGNORE,
-      )
-    );
+  fn final_edge_is_retained_once_with_original_pixels() {
+    let full = DynamicImage::ImageRgba8(page_image(120, 330));
+    let matching = trim_long_matching_edge(full.clone());
+    assert_eq!(matching.dimensions(), (120, 330 - LONG_CAPTURE_BOTTOM_EDGE_IGNORE));
+    let tail = verified_long_tail(full.clone(), &matching).expect("valid tail").expect("bottom edge");
+    assert_eq!(tail.dimensions(), (120, LONG_CAPTURE_BOTTOM_EDGE_IGNORE));
+    let final_image = stitch_long_capture(&[(matching, 0), (tail, 0)]).expect("complete bottom");
+    assert_eq!(final_image.to_rgba8(), full.to_rgba8());
+  }
+
+  #[test]
+  fn tail_rejects_changed_or_mismatched_viewport() {
+    let full = DynamicImage::ImageRgba8(page_image(120, 330));
+    let wrong = DynamicImage::ImageRgba8(page_image(100, 330 - LONG_CAPTURE_BOTTOM_EDGE_IGNORE));
+    assert!(verified_long_tail(full.clone(), &wrong).is_err());
+    let changed = DynamicImage::ImageRgba8(RgbaImage::from_pixel(120, 330 - LONG_CAPTURE_BOTTOM_EDGE_IGNORE, Rgba([0,0,0,255])));
+    assert!(verified_long_tail(full, &changed).is_err());
   }
 
   #[test]

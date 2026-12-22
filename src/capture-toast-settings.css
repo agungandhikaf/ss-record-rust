@@ -5,6 +5,7 @@
 .capture-notification-settings>summary svg{width:18px;height:18px}
 .capture-notification-settings .capture-notification-popover{width:310px;max-width:calc(100vw - 24px);z-index:40}
 .capture-notification-popover h2{margin:0 0 7px}
+.capture-notification-popover .capture-settings-heading{margin-top:16px}
 .notification-setting{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid var(--line);font-size:12px}
 .notification-setting select{width:129px;border:1px solid var(--line);background:var(--soft);color:var(--text);border-radius:6px;padding:5px;font:inherit}
 .notification-setting input[type=checkbox]{accent-color:var(--blue);width:16px;height:16px}

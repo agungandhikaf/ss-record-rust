@@ -1,7 +1,7 @@
 // Keep only a small, process-local identity of the app/window that was active
 // before the capture editor opened. No extra permissions or global hooks.
 #[cfg(target_os = "macos")]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Target(i32);
 
 #[cfg(target_os = "macos")]
@@ -43,7 +43,7 @@ pub fn restore(target: Target) {
 }
 
 #[cfg(target_os = "windows")]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     hwnd: usize,
     pid: u32,
@@ -87,7 +87,7 @@ pub fn restore(target: Target) {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Target;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]

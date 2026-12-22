@@ -1,17 +1,38 @@
 // A borderless overlay, not a macOS native fullscreen Space. The dashboard
 // retains its original size and is never brought forward to edit a capture.
-use tauri::{PhysicalPosition, PhysicalSize, Window};
+use tauri::Window;
+#[cfg(not(target_os = "macos"))]
+use tauri::{PhysicalPosition, PhysicalSize};
 
-pub fn present(window: &Window) -> Result<(), String> {
-    let monitor = window.primary_monitor().map_err(|e| e.to_string())?
-        .ok_or("Layar utama tidak tersedia.")?;
-    let size = monitor.size();
-    let position = monitor.position();
-    window.set_size(PhysicalSize::new(size.width, size.height)).map_err(|e| e.to_string())?;
-    window.set_position(PhysicalPosition::new(position.x, position.y)).map_err(|e| e.to_string())?;
+// Set the final frame while the editor is still hidden. Repeating the resize
+// during show can briefly expose a small canvas or an unfinished webview frame.
+pub fn prepare(window: &Window) -> Result<(), String> {
     window.set_always_on_top(true).map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
-    prepare_mac_window(window)?;
+    {
+        prepare_mac_window(window)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let monitor = window.primary_monitor().map_err(|e| e.to_string())?
+            .ok_or("Layar utama tidak tersedia.")?;
+        let size = monitor.size();
+        let position = monitor.position();
+        let current_size = window.outer_size().map_err(|e| e.to_string())?;
+        if current_size.width != size.width || current_size.height != size.height {
+            window.set_size(PhysicalSize::new(size.width, size.height)).map_err(|e| e.to_string())?;
+        }
+        let current_position = window.outer_position().map_err(|e| e.to_string())?;
+        if current_position.x != position.x || current_position.y != position.y {
+            window.set_position(PhysicalPosition::new(position.x, position.y)).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+// Only show and focus here: geometry was prepared before the capture, and the
+// webview has already decoded and drawn its screenshot before calling present.
+pub fn present(window: &Window) -> Result<(), String> {
     window.show().map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
     focus_mac_window(window)?;
@@ -22,7 +43,7 @@ pub fn present(window: &Window) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn prepare_mac_window(window: &Window) -> Result<(), String> {
-    use cocoa::base::{id, YES, NO};
+    use cocoa::base::{id, NO};
     use cocoa::foundation::NSRect;
     use objc::{class, msg_send, sel, sel_impl};
 
@@ -40,7 +61,12 @@ fn prepare_mac_window(window: &Window) -> Result<(), String> {
         // Above normal application windows and the menu bar. Frame uses
         // AppKit points rather than screenshot pixels (including Retina).
         let _: () = msg_send![ns_window, setLevel: 25isize];
-        let _: () = msg_send![ns_window, setFrame: frame display: YES];
+        let current: NSRect = msg_send![ns_window, frame];
+        if current.origin.x != frame.origin.x || current.origin.y != frame.origin.y ||
+           current.size.width != frame.size.width || current.size.height != frame.size.height {
+            // Do not request an immediate display or animate a hidden resize.
+            let _: () = msg_send![ns_window, setFrame: frame display: NO animate: NO];
+        }
     }
     Ok(())
 }

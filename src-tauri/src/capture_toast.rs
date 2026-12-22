@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{sync::Mutex, thread, time::Duration};
+use std::{sync::Mutex, thread, time::{Duration, Instant}};
 use tauri::{AppHandle, Manager, Window};
 #[cfg(not(target_os = "macos"))]
 use tauri::PhysicalPosition;
@@ -37,6 +37,7 @@ struct Inner {
     pending: Option<PendingToast>,
     presented: bool,
     capturing: bool,
+    last_hidden_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -62,6 +63,7 @@ pub fn clear(app: &AppHandle, token: Option<u64>) -> Result<bool, String> {
         None => false,
     };
     let had_toast = visible || state.pending.is_some();
+    let was_presented = state.presented;
     state.pending = None;
     state.presented = false;
     if had_toast {
@@ -70,17 +72,38 @@ pub fn clear(app: &AppHandle, token: Option<u64>) -> Result<bool, String> {
             if toast_is_visible(&window)? {
                 return Err("Could not hide capture notification; screenshot cancelled.".into());
             }
+            // Pending notifications which have never been shown need no
+            // compositor delay. Track a real hide even if it occurred just
+            // before the next screenshot (normal expiry/manual dismiss).
+            if visible || was_presented {
+                state.last_hidden_at = Some(Instant::now());
+            }
         }
     }
     Ok(had_toast)
 }
 
-// Backend defense in depth: all screen capture entry points call this.
-// The frontend also hides and waits before invoking a blocking capture.
-pub struct CaptureGuard(AppHandle);
+// Capture preparation is handled once in Rust, rather than via multiple
+// frontend IPC calls. Keep the original 180ms safety interval after a real
+// hide, but allow other preparation (dashboard hide, deliberate delays) to
+// consume that interval in parallel.
+pub struct CaptureGuard {
+    app: AppHandle,
+    settle_until: Option<Instant>,
+}
+impl CaptureGuard {
+    pub fn wait_until_hidden(&self) {
+        if let Some(deadline) = self.settle_until {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                thread::sleep(remaining);
+            }
+        }
+    }
+}
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
-        let store = self.0.state::<ToastState>();
+        let store = self.app.state::<ToastState>();
         if let Ok(mut state) = store.0.lock() {
             state.capturing = false;
         };
@@ -95,11 +118,26 @@ pub fn before_capture(window: &Window) -> Result<CaptureGuard, String> {
         if state.capturing { return Err("Capture already in progress".into()); }
         state.capturing = true;
     }
-    let guard = CaptureGuard(app);
-    if clear(&guard.0, None)? {
-        thread::sleep(Duration::from_millis(HIDE_SETTLE_MS));
-    }
+    let mut guard = CaptureGuard { app, settle_until: None };
+    clear(&guard.app, None)?;
+    guard.settle_until = {
+        let store = guard.app.state::<ToastState>();
+        let state = lock(&store)?;
+        state.last_hidden_at.map(|t| t + Duration::from_millis(HIDE_SETTLE_MS))
+    };
     Ok(guard)
+}
+
+// Direct native hide/visibility verification avoids a fixed 650ms dashboard
+// delay for ordinary captures. The caller still allows compositor settling.
+// Do not capture if the dashboard could not be hidden.
+pub fn hide_dashboard_for_capture(window: &Window) -> Result<bool, String> {
+    if !toast_is_visible(window)? { return Ok(false); }
+    hide_without_focus(window)?;
+    if toast_is_visible(window)? {
+        return Err("Dashboard belum tersembunyi; screenshot dibatalkan.".into());
+    }
+    Ok(true)
 }
 
 #[tauri::command]
